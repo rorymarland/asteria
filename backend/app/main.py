@@ -1,0 +1,353 @@
+"""Asteria API and web server."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timezone
+
+from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import astro, events, feeds, fetch, locations, satellites
+from .config import settings
+
+__version__ = "0.1.0"
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("asteria")
+
+H = settings  # shorthand
+
+
+def loc_args(lat: float | None, lon: float | None, elev: float | None) -> tuple[float, float, float]:
+    return (H.home_lat if lat is None else lat, H.home_lon if lon is None else lon,
+            H.home_elevation if elev is None else elev)
+
+
+def loc_key(lat: float, lon: float) -> str:
+    return f"{lat:.2f},{lon:.2f}"
+
+
+# ------------------------------------------------------------------ background refresh
+
+async def warm_loop() -> None:
+    """Keep the live feeds warm so pages load instantly and data is continually updated."""
+    tick = 0
+    while True:
+        try:
+            jobs = [feeds.space_weather(), feeds.aurora(H.home_lat, H.home_lon)]
+            if tick % 6 == 0:  # every 30 minutes
+                jobs += [feeds.conditions(H.home_lat, H.home_lon), feeds.launches(), feeds.donki()]
+            if tick % 36 == 0:  # every 3 hours
+                jobs += [feeds.people_in_space(), feeds.close_approaches(), feeds.fireballs(), feeds.apod(),
+                         feeds.epic(), feeds.spaceflight_events()]
+                jobs += [satellites.tle_group(g) for g in H.satellite_groups]
+            await asyncio.gather(*jobs, return_exceptions=True)
+            if tick % 6 == 0:
+                await passes(None, None, None, None, "stations,visual", False)
+                await events_api(None, None, None, 365)
+            for k in ("sdo-193", "sdo-hmi", "lasco-c3", "ovation-north"):
+                await feeds.image(k)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("warm loop error: %s", exc)
+        tick += 1
+        await asyncio.sleep(300)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    task = asyncio.create_task(warm_loop())
+    yield
+    task.cancel()
+    await fetch.close()
+
+
+app = FastAPI(title="Asteria", version=__version__, lifespan=lifespan)
+
+
+# ------------------------------------------------------------------ meta
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "version": __version__}
+
+
+@app.get("/api/config")
+async def config():
+    return {
+        "version": __version__,
+        "home": locations.home(),
+        "timezone": H.timezone,
+        "nasa_key": not H.nasa_key_is_demo,
+        "open_meteo": H.open_meteo_enabled,
+        "satellite_groups": [{"id": g, "label": satellites.GROUPS.get(g, g)} for g in H.satellite_groups],
+        "all_satellite_groups": satellites.GROUPS,
+    }
+
+
+@app.get("/api/sources")
+async def sources():
+    now = time.time()
+    out = []
+    for s in fetch.sources.values():
+        if s.last_ok and (not s.last_error_at or s.last_ok >= s.last_error_at):
+            state = "ok"
+        elif s.last_error and s.last_ok:
+            state = "stale"
+        elif s.last_error:
+            state = "error"
+        else:
+            state = "idle"
+        out.append({"key": s.key, "name": s.name, "url": s.url, "category": s.category, "state": state,
+                    "last_ok": s.last_ok, "age_s": round(now - s.last_ok) if s.last_ok else None,
+                    "error": s.last_error, "requests": s.requests})
+    out.sort(key=lambda x: (x["category"], x["name"]))
+    return {"sources": out, "computed": [
+        {"name": "Astronomy Engine", "url": "https://github.com/cosinekitty/astronomy",
+         "detail": "Sun, Moon and planet positions, rise/set, eclipses, phases, apsides, elongations"},
+        {"name": "Skyfield + JPL DE421", "url": "https://rhodesmill.org/skyfield/",
+         "detail": "SGP4 satellite propagation, pass prediction, sunlit checks"},
+        {"name": "d3-celestial catalogues", "url": "https://github.com/ofrohn/d3-celestial",
+         "detail": "41,000 stars (Hipparcos to mag 8), constellations, Messier/NGC objects, Milky Way"},
+        {"name": "IMO meteor shower list", "url": "https://www.imo.net/resources/calendar/",
+         "detail": "Shower radiants, rates and peak solar longitudes"},
+    ]}
+
+
+# ------------------------------------------------------------------ locations
+
+@app.get("/api/locations")
+async def list_locations():
+    return locations.all_locations()
+
+
+@app.post("/api/locations")
+async def save_location(loc: locations.Location):
+    return locations.upsert(loc)
+
+
+@app.delete("/api/locations/{loc_id}")
+async def delete_location(loc_id: str):
+    if loc_id == "home":
+        raise HTTPException(400, "Home is set in the .env file")
+    if not locations.delete(loc_id):
+        raise HTTPException(404, "Not found")
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ astronomy
+
+@app.get("/api/ephemeris")
+async def ephemeris(lat: float | None = None, lon: float | None = None, elev: float | None = None,
+                    t: datetime | None = None):
+    la, lo, el = loc_args(lat, lon, elev)
+    when = t or datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    res = await asyncio.to_thread(astro.ephemeris, la, lo, el, when)
+    res["showers"] = events.active_showers(when)
+    return res
+
+
+_tonight_cache: dict[str, tuple[float, dict]] = {}
+
+
+@app.get("/api/tonight")
+async def tonight(lat: float | None = None, lon: float | None = None, elev: float | None = None,
+                  day: date | None = Query(default=None, alias="date"), tz: str | None = None):
+    la, lo, el = loc_args(lat, lon, elev)
+    zone = tz or H.timezone
+    key = f"{loc_key(la, lo)}:{day}:{zone}"
+    hit = _tonight_cache.get(key)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    res = await asyncio.to_thread(astro.tonight, la, lo, el, day, zone)
+    _tonight_cache[key] = (time.time(), res)
+    if len(_tonight_cache) > 64:
+        _tonight_cache.pop(next(iter(_tonight_cache)))
+    return res
+
+
+@app.get("/api/events")
+async def events_api(lat: float | None = None, lon: float | None = None, elev: float | None = None,
+                     days: int = Query(default=365, ge=1, le=730)):
+    la, lo, el = loc_args(lat, lon, elev)
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    async def produce():
+        start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        return await asyncio.to_thread(events.find_events, la, lo, el, start, days)
+
+    v, f, s = await fetch.cached(f"events:{loc_key(la, lo)}:{today}:{days}", 12 * 3600, produce)
+    return {"events": v, "computed": f}
+
+
+@app.get("/api/showers")
+async def showers():
+    return {"showers": events.SHOWERS, "active": events.active_showers(datetime.now(timezone.utc))}
+
+
+# ------------------------------------------------------------------ satellites
+
+@app.get("/api/satellites/tle")
+async def tle(groups: str = "stations,visual"):
+    out, meta = [], {}
+    seen: set[int] = set()
+    for g in [x.strip() for x in groups.split(",") if x.strip()][:8]:
+        r = await satellites.tle_group(g)
+        meta[g] = {"fetched": r.get("fetched"), "stale": r.get("stale"), "error": r.get("error"),
+                   "count": len(r["data"] or [])}
+        for s in r["data"] or []:
+            if s["norad"] not in seen:
+                seen.add(s["norad"])
+                out.append(s)
+    return {"satellites": out, "groups": meta}
+
+
+@app.get("/api/satellites/passes")
+async def passes(lat: float | None = None, lon: float | None = None, elev: float | None = None,
+                 days: int | None = None, groups: str = "stations,visual", all: bool = False):  # noqa: A002
+    la, lo, el = loc_args(lat, lon, elev)
+    d = min(days or H.pass_days, 10)
+    sats, seen = [], set()
+    for g in groups.split(","):
+        r = await satellites.tle_group(g.strip())
+        for s in r["data"] or []:
+            if s["norad"] not in seen:
+                seen.add(s["norad"])
+                sats.append(s)
+    if not sats:
+        return {"passes": [], "error": "No satellite element sets available yet", "computed": None}
+
+    async def produce():
+        return await asyncio.to_thread(satellites.compute_passes, sats, la, lo, el, d, H.pass_min_altitude, not all)
+
+    key = f"passes:{loc_key(la, lo)}:{groups}:{d}:{all}"
+    v, f, s = await fetch.cached(key, 1800, produce, persist=True)
+    now = datetime.now(timezone.utc).isoformat()
+    return {"passes": [p for p in v if p.get("set", {}).get("time", "9") >= now[:19]], "computed": f}
+
+
+@app.get("/api/satellites/track/{norad}")
+async def track(norad: int, groups: str = "stations,visual"):
+    for g in groups.split(","):
+        r = await satellites.tle_group(g.strip())
+        for s in r["data"] or []:
+            if s["norad"] == norad:
+                return {"name": s["name"], "track": await asyncio.to_thread(satellites.ground_track, s)}
+    raise HTTPException(404, "Satellite not found in loaded groups")
+
+
+# ------------------------------------------------------------------ feeds
+
+@app.get("/api/spaceweather")
+async def spaceweather():
+    return await feeds.space_weather()
+
+
+@app.get("/api/aurora")
+async def aurora(lat: float | None = None, lon: float | None = None):
+    la, lo, _ = loc_args(lat, lon, None)
+    return await feeds.aurora(la, lo)
+
+
+@app.get("/api/donki")
+async def donki():
+    return await feeds.donki()
+
+
+@app.get("/api/launches")
+async def launches():
+    l, e = await asyncio.gather(feeds.launches(), feeds.spaceflight_events())
+    return {"launches": l, "events": e}
+
+
+@app.get("/api/neo")
+async def neo():
+    c, f = await asyncio.gather(feeds.close_approaches(), feeds.fireballs())
+    return {"close_approaches": c, "fireballs": f}
+
+
+@app.get("/api/people")
+async def people():
+    return await feeds.people_in_space()
+
+
+@app.get("/api/apod")
+async def apod():
+    return await feeds.apod()
+
+
+@app.get("/api/epic")
+async def epic():
+    return await feeds.epic()
+
+
+@app.get("/api/conditions")
+async def conditions(lat: float | None = None, lon: float | None = None):
+    la, lo, _ = loc_args(lat, lon, None)
+    return await feeds.conditions(la, lo)
+
+
+@app.get("/api/wiki")
+async def wiki(title: str):
+    return await feeds.wikipedia(title)
+
+
+@app.get("/api/moon")
+async def moon(t: datetime | None = None):
+    return await feeds.moon_image(t or datetime.now(timezone.utc))
+
+
+@app.get("/api/images")
+async def image_list():
+    return [{"key": k, "label": v[1]} for k, v in feeds.IMAGES.items()]
+
+
+@app.get("/api/img/{key}")
+async def img(key: str):
+    res = await feeds.image(key)
+    if not res:
+        raise HTTPException(404, "Image unavailable")
+    data, ct = res
+    return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=300"})
+
+
+ALLOWED_REMOTE = ("https://apod.nasa.gov/", "https://epic.gsfc.nasa.gov/", "https://svs.gsfc.nasa.gov/",
+                  "https://upload.wikimedia.org/", "https://thespacedevs-prod.nyc3.digitaloceanspaces.com/",
+                  "https://corquaid.github.io/", "https://img.youtube.com/")
+
+
+@app.get("/api/proxy")
+async def proxy(url: str):
+    """Cache remote images from a fixed allow-list so the browser only talks to Asteria."""
+    if not url.startswith(ALLOWED_REMOTE):
+        raise HTTPException(400, "Host not allowed")
+    res = await feeds.image(f"remote:{url}", url, ttl=7 * 86400)
+    if not res:
+        raise HTTPException(404, "Image unavailable")
+    data, ct = res
+    return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ------------------------------------------------------------------ static SPA
+
+static_dir = settings.static_dir
+if static_dir.exists():
+    if (static_dir / "_app").exists():
+        app.mount("/_app", StaticFiles(directory=static_dir / "_app"), name="app-assets")
+    if (static_dir / "data").exists():
+        app.mount("/data", StaticFiles(directory=static_dir / "data"), name="catalogues")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str):
+        if path.startswith("api/"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        f = (static_dir / path).resolve()
+        if path and f.is_file() and static_dir.resolve() in f.parents:
+            return FileResponse(f)
+        return FileResponse(static_dir / "index.html", headers={"Cache-Control": "no-cache"})

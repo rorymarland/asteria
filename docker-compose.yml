@@ -1,0 +1,12 @@
+# Asteria: self-hosted astronomy dashboard.
+# Only this file and .env are needed on the NAS; everything else is in the image.
+services:
+  asteria:
+    image: ghcr.io/rorymarland/asteria:latest
+    container_name: asteria
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${ASTERIA_PORT:-8790}:8000"
+    volumes:
+      - ./data:/data

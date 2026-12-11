@@ -1,0 +1,993 @@
+<script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
+	import { page } from '$app/state';
+	import * as A from 'astronomy-engine';
+	import { SkyRenderer, type Picked, type SatState, type Radiant } from '$lib/sky/engine';
+	import { loadCatalog, starLabel, DSO_TYPES, type Catalog } from '$lib/sky/catalog';
+	import { prefs, savePrefs, clock, simNow, currentPlace, app, setSim } from '$lib/state.svelte';
+	import { api } from '$lib/api';
+	import { hm, dayLong, compass, raStr, decStr, km } from '$lib/format';
+	import Timeline from '$lib/components/Timeline.svelte';
+
+	let canvas: HTMLCanvasElement | undefined = $state();
+	let wrap: HTMLDivElement | undefined = $state();
+	let sky: SkyRenderer | null = null;
+	let cat: Catalog | null = $state(null);
+	let now = $state(Date.now());
+	let selected: Picked | null = $state(null);
+	let follow = $state(false);
+	let panel: 'object' | 'layers' | 'find' = $state('layers');
+	let panelOpen = $state(true);
+	let query = $state('');
+	let satMeta: { name: string; norad: number; group: string }[] = [];
+	let sats: SatState[] = $state([]);
+	let satStatus = $state('');
+	let gyro = $state(false);
+	let sunAlt = $state(0);
+	let limMag = $state(0);
+	let fovDeg = $state(100);
+	let showers: { code: string; name: string; ra: number; dec: number; zhr: number; lambda: number; width: number }[] = [];
+	let raf = 0;
+	let dirty = true;
+	let worker: Worker | null = null;
+	let lastProp = 0;
+	let pending = false;
+	let pendingSat: number | null = null;
+
+	const LAYERS: [keyof typeof prefs.layers, string][] = [
+		['atmosphere', 'Daylight and twilight'],
+		['horizon', 'Ground and compass points'],
+		['constellations', 'Constellation lines'],
+		['constellationNames', 'Constellation names'],
+		['starNames', 'Star names'],
+		['milkyWay', 'Milky Way'],
+		['dso', 'Deep-sky objects'],
+		['planets', 'Sun, Moon and planets'],
+		['satellites', 'Satellites'],
+		['satLabels', 'Satellite names'],
+		['radiants', 'Meteor radiants'],
+		['ecliptic', 'Ecliptic'],
+		['grid', 'Altitude/azimuth grid'],
+		['equatorial', 'Equatorial grid']
+	];
+
+	function place() {
+		return currentPlace();
+	}
+
+	function sync() {
+		if (!sky) return;
+		const p = place();
+		sky.obs = { lat: p.lat, lon: p.lon, elevation: p.elevation ?? 0, bortle: p.bortle ?? 5 };
+		sky.layers = prefs.layers;
+		sky.refractionOn = prefs.refraction;
+		sky.magBoost = prefs.magBoost;
+		dirty = true;
+	}
+
+	function activeRadiants(t: number): Radiant[] {
+		if (!showers.length) return [];
+		const lam = (A.EclipticLongitude(A.Body.Earth, new Date(t)) + 180) % 360;
+		return showers
+			.map((s) => ({ s, d: ((lam - s.lambda + 540) % 360) - 180 }))
+			.filter(({ s, d }) => Math.abs(d) <= s.width)
+			.map(({ s, d }) => ({ code: s.code, name: s.name, ra: s.ra, dec: s.dec, zhr: s.zhr, days_from_peak: d / 0.9856 }));
+	}
+
+	function propagate(t: number, force = false) {
+		if (!worker || !satMeta.length || pending) return;
+		const real = performance.now();
+		if (!force && real - lastProp < (clock.live || clock.rate === 1 ? 900 : 80)) return;
+		lastProp = real;
+		pending = true;
+		const p = place();
+		const sv = A.GeoVector(A.Body.Sun, new Date(t), true);
+		const len = Math.hypot(sv.x, sv.y, sv.z);
+		worker.postMessage({
+			type: 'propagate',
+			time: t,
+			lat: p.lat,
+			lon: p.lon,
+			elev: p.elevation ?? 0,
+			sun: [sv.x / len, sv.y / len, sv.z / len],
+			track: selected?.kind === 'sat' ? Number(selected.id) : undefined
+		});
+	}
+
+	async function loadSats() {
+		if (!prefs.layers.satellites) return;
+		try {
+			const r = await api('/api/satellites/tle', { groups: prefs.satGroups.join(',') });
+			satMeta = r.satellites.map((s: any) => ({ name: s.name, norad: s.norad, group: s.group }));
+			worker?.postMessage({ type: 'load', tles: r.satellites });
+			const errors = Object.values(r.groups as Record<string, any>).filter((g) => g.error && !g.count);
+			satStatus = satMeta.length
+				? `${satMeta.length.toLocaleString('en-GB')} satellites tracked`
+				: errors.length
+					? 'Satellite data unavailable: CelesTrak could not be reached'
+					: '';
+			propagate(simNow(), true);
+		} catch {
+			satStatus = 'Satellite data unavailable';
+		}
+	}
+
+	function loop() {
+		raf = requestAnimationFrame(loop);
+		const t = simNow();
+		const moving = !clock.live && clock.rate !== 0 && clock.rate !== undefined;
+		const tick = Math.abs(t - now) >= (clock.live ? 1000 : 16);
+		if (tick) {
+			now = t;
+			dirty = true;
+			propagate(t);
+		}
+		if (follow && selected && sky) {
+			const loc = sky.locate(selected);
+			if (loc) {
+				sky.view.az = loc.az;
+				sky.view.alt = Math.max(-10, Math.min(90, loc.alt));
+			}
+		}
+		if (dirty && sky) {
+			sky.time = new Date(now);
+			sky.selected = selected;
+			sky.radiants = prefs.layers.radiants ? activeRadiants(now) : [];
+			sky.render();
+			sunAlt = sky.sunAlt;
+			limMag = sky.limitingMag();
+			fovDeg = sky.view.fov;
+			if (selected) refreshSelected();
+			dirty = moving;
+		}
+	}
+
+	function refreshSelected() {
+		if (!sky || !selected) return;
+		const loc = sky.locate(selected);
+		const body = ['sun', 'moon', 'planet'].includes(selected.kind) ? sky.bodies.find((b) => b.name.toLowerCase() === selected!.id) : null;
+		const stale = body && (selected.extra?.distance_au !== body.dist || selected.mag !== body.mag);
+		if (loc && (stale || Math.abs(loc.alt - selected.alt) > 0.01 || Math.abs(loc.az - selected.az) > 0.01)) {
+			selected = {
+				...selected,
+				alt: loc.alt,
+				az: loc.az,
+				...(body ? { mag: body.mag, ra: body.ra, dec: body.dec, extra: { ...selected.extra, illumination: body.illum, distance_au: body.dist } } : {})
+			};
+		}
+	}
+
+	// ------------------------------------------------------------ interaction
+	const pointers = new Map<number, { x: number; y: number }>();
+	let downAt = { x: 0, y: 0, t: 0 };
+	let pinchDist = 0;
+
+	function pdown(e: PointerEvent) {
+		canvas!.setPointerCapture(e.pointerId);
+		pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+		downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
+		if (pointers.size === 2) {
+			const [a, b] = [...pointers.values()];
+			pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+		}
+	}
+	function pmove(e: PointerEvent) {
+		if (!sky || !pointers.has(e.pointerId)) return;
+		const prev = pointers.get(e.pointerId)!;
+		pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+		if (pointers.size === 2) {
+			const [a, b] = [...pointers.values()];
+			const d = Math.hypot(a.x - b.x, a.y - b.y);
+			if (pinchDist > 0) zoom(pinchDist / d);
+			pinchDist = d;
+			return;
+		}
+		const dx = e.clientX - prev.x;
+		const dy = e.clientY - prev.y;
+		if (!dx && !dy) return;
+		gyro = false;
+		follow = false;
+		const k = sky.view.fov / Math.min(sky.w, sky.h);
+		sky.view.az = (sky.view.az - dx * k * 1.1 + 360) % 360;
+		sky.view.alt = Math.max(-30, Math.min(90, sky.view.alt + dy * k * 1.1));
+		dirty = true;
+	}
+	function pup(e: PointerEvent) {
+		pointers.delete(e.pointerId);
+		if (pointers.size < 2) pinchDist = 0;
+		const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
+		if (moved < 6 && performance.now() - downAt.t < 500 && sky) {
+			const r = canvas!.getBoundingClientRect();
+			const hit = sky.pick(e.clientX - r.left, e.clientY - r.top);
+			select(hit);
+		}
+	}
+	function zoom(f: number) {
+		if (!sky) return;
+		sky.view.fov = Math.max(1, Math.min(200, sky.view.fov * f));
+		dirty = true;
+	}
+	function wheel(e: WheelEvent) {
+		e.preventDefault();
+		zoom(Math.exp(e.deltaY * 0.0012));
+	}
+	function keys(e: KeyboardEvent) {
+		if (!sky || (e.target as HTMLElement).closest('input, select, textarea')) return;
+		const s = sky.view.fov / 20;
+		if (e.key === 'ArrowLeft') sky.view.az = (sky.view.az - s + 360) % 360;
+		else if (e.key === 'ArrowRight') sky.view.az = (sky.view.az + s) % 360;
+		else if (e.key === 'ArrowUp') sky.view.alt = Math.min(90, sky.view.alt + s);
+		else if (e.key === 'ArrowDown') sky.view.alt = Math.max(-30, sky.view.alt - s);
+		else if (e.key === '+' || e.key === '=') zoom(0.85);
+		else if (e.key === '-') zoom(1.18);
+		else if (e.key === 'Escape') select(null);
+		else return;
+		dirty = true;
+	}
+
+	function select(p: Picked | null) {
+		selected = p;
+		follow = false;
+		if (p) {
+			panel = 'object';
+			panelOpen = true;
+		}
+		dirty = true;
+		if (p?.kind === 'sat') propagate(simNow(), true);
+	}
+
+	function centreOn(p: Picked) {
+		if (!sky) return;
+		const loc = sky.locate(p);
+		if (!loc) return;
+		const from = { ...sky.view };
+		const to = { az: loc.az, alt: Math.max(-10, Math.min(88, loc.alt)), fov: Math.min(from.fov, p.kind === 'constellation' ? 50 : 40) };
+		let dAz = ((to.az - from.az + 540) % 360) - 180;
+		const t0 = performance.now();
+		const anim = () => {
+			const k = Math.min(1, (performance.now() - t0) / 600);
+			const e = 1 - Math.pow(1 - k, 3);
+			sky!.view.az = (from.az + dAz * e + 360) % 360;
+			sky!.view.alt = from.alt + (to.alt - from.alt) * e;
+			sky!.view.fov = from.fov + (to.fov - from.fov) * e;
+			dirty = true;
+			if (k < 1) requestAnimationFrame(anim);
+		};
+		anim();
+	}
+
+	// ------------------------------------------------------------ search
+	interface Entry {
+		label: string;
+		sub: string;
+		pick: () => Picked | null;
+	}
+
+	const results: Entry[] = $derived.by(() => {
+		const q = query.trim().toLowerCase();
+		if (q.length < 2 || !cat || !sky) return [];
+		const out: Entry[] = [];
+		const s = sky;
+		for (const b of ['Sun', 'Moon', 'Mercury', 'Venus', 'Mars', 'Jupiter', 'Saturn', 'Uranus', 'Neptune']) {
+			if (b.toLowerCase().includes(q))
+				out.push({
+					label: b,
+					sub: b === 'Sun' ? 'Star' : b === 'Moon' ? 'Moon' : 'Planet',
+					pick: () => {
+						const body = s.bodies.find((x) => x.name === b)!;
+						return { kind: b === 'Sun' ? 'sun' : b === 'Moon' ? 'moon' : 'planet', id: b.toLowerCase(), name: b, alt: body.alt, az: body.az, mag: body.mag, ra: body.ra, dec: body.dec };
+					}
+				});
+		}
+		for (const c of cat.constellations)
+			if (c.name.toLowerCase().includes(q) && out.length < 30)
+				out.push({ label: c.name, sub: 'Constellation', pick: () => ({ kind: 'constellation', id: c.id, name: c.name, alt: 0, az: 0, ra: c.ra, dec: c.dec }) });
+		for (const [hip, n] of Object.entries(cat.names)) {
+			if (out.length >= 30) break;
+			if (n.n && n.n.toLowerCase().includes(q)) {
+				const i = cat.starHip.indexOf(Number(hip));
+				if (i < 0) continue;
+				out.push({
+					label: n.n,
+					sub: `Star in ${n.c}, mag ${cat.starMag[i].toFixed(1)}`,
+					pick: () => ({ kind: 'star', id: `HIP${hip}`, name: n.n, alt: 0, az: 0, mag: cat!.starMag[i], ra: cat!.starRa[i], dec: cat!.starDec[i], extra: { hip: Number(hip), constellation: n.c, bv: cat!.starBV[i] } })
+				});
+			}
+		}
+		for (const d of cat.dsos) {
+			if (out.length >= 40) break;
+			if (d.id.toLowerCase().replace(' ', '') === q.replace(' ', '') || d.name.toLowerCase().includes(q) || d.id.toLowerCase().startsWith(q))
+				out.push({
+					label: d.name ? `${d.id} · ${d.name}` : d.id,
+					sub: DSO_TYPES[d.type] || 'Deep-sky object',
+					pick: () => ({ kind: 'dso', id: d.id, name: d.name ? `${d.id} · ${d.name}` : d.id, alt: 0, az: 0, mag: typeof d.mag === 'number' ? d.mag : null, ra: d.ra, dec: d.dec, extra: { dso: d } })
+				});
+		}
+		for (const m of satMeta) {
+			if (out.length >= 50) break;
+			if (m.name.toLowerCase().includes(q) || String(m.norad) === q)
+				out.push({
+					label: m.name,
+					sub: `Satellite · NORAD ${m.norad}`,
+					pick: () => {
+						const st = sats.find((x) => x.norad === m.norad);
+						return st ? { kind: 'sat', id: String(m.norad), name: m.name, alt: st.alt, az: st.az, extra: { range: st.range, lit: st.lit, lat: st.lat, lon: st.lon, height: st.height, group: st.group } } : null;
+					}
+				});
+		}
+		return out;
+	});
+
+	function choose(e: Entry) {
+		const p = e.pick();
+		if (!p || !sky) return;
+		const loc = sky.locate(p);
+		if (loc) {
+			p.alt = loc.alt;
+			p.az = loc.az;
+		}
+		select(p);
+		centreOn(p);
+		query = '';
+	}
+
+	// ------------------------------------------------------------ device orientation
+	async function toggleGyro() {
+		if (gyro) {
+			gyro = false;
+			return;
+		}
+		const D = DeviceOrientationEvent as any;
+		if (typeof D?.requestPermission === 'function') {
+			try {
+				if ((await D.requestPermission()) !== 'granted') return;
+			} catch {
+				return;
+			}
+		}
+		gyro = true;
+	}
+	function orient(e: DeviceOrientationEvent) {
+		if (!gyro || !sky || e.beta === null) return;
+		const heading = (e as any).webkitCompassHeading ?? (e.alpha !== null ? (360 - e.alpha) % 360 : null);
+		if (heading === null) return;
+		sky.view.az = heading;
+		sky.view.alt = Math.max(-30, Math.min(90, e.beta - 90));
+		dirty = true;
+	}
+
+	// ------------------------------------------------------------ lifecycle
+	let ro: ResizeObserver;
+	onMount(() => {
+		sky = new SkyRenderer(canvas!);
+		sky.layers = prefs.layers;
+		sync();
+		ro = new ResizeObserver(() => {
+			const r = wrap!.getBoundingClientRect();
+			sky!.resize(r.width, r.height);
+			if (r.width < 700) sky!.view.fov = Math.min(sky!.view.fov, 90);
+			dirty = true;
+		});
+		ro.observe(wrap!);
+		loadCatalog().then((c) => {
+			cat = c;
+			sky!.cat = c;
+			dirty = true;
+			const focus = page.url.searchParams.get('focus');
+			if (focus) focusId(focus);
+		});
+		const sp = page.url.searchParams;
+		for (const k of ['az', 'alt', 'fov'] as const) {
+			const v = parseFloat(sp.get(k) ?? '');
+			if (!isNaN(v)) sky.view[k] = v;
+		}
+		const tparam = page.url.searchParams.get('t');
+		if (tparam && !isNaN(Date.parse(tparam))) setSim(Date.parse(tparam), 0);
+		worker = new Worker(new URL('$lib/sky/satworker.ts', import.meta.url), { type: 'module' });
+		worker.onmessage = (ev) => {
+			pending = false;
+			const d: Float32Array = ev.data.data;
+			const list: SatState[] = [];
+			for (let i = 0; i < satMeta.length; i++) {
+				const o = i * 7;
+				if (d[o + 1] < -90) continue;
+				list.push({ ...satMeta[i], az: d[o], alt: d[o + 1], range: d[o + 2], lit: d[o + 3] > 0.5, lat: d[o + 4], lon: d[o + 5], height: d[o + 6] });
+			}
+			sats = list;
+			if (pendingSat !== null) {
+				const st = list.find((x) => x.norad === pendingSat);
+				if (st) {
+					pendingSat = null;
+					const p: Picked = { kind: 'sat', id: String(st.norad), name: st.name, alt: st.alt, az: st.az, extra: { range: st.range, lit: st.lit, lat: st.lat, lon: st.lon, height: st.height, group: st.group } };
+					if (sky) sky.sats = list;
+					select(p);
+					centreOn(p);
+				}
+			}
+			if (sky) {
+				sky.sats = list;
+				sky.satTrack = ev.data.track;
+			}
+			dirty = true;
+		};
+		loadSats();
+		api('/api/showers')
+			.then((r) => (showers = r.showers))
+			.catch(() => {});
+		const satTimer = setInterval(loadSats, 3 * 3600_000);
+		window.addEventListener('deviceorientation', orient);
+		raf = requestAnimationFrame(loop);
+		return () => {
+			clearInterval(satTimer);
+			window.removeEventListener('deviceorientation', orient);
+		};
+	});
+
+	function focusId(id: string) {
+		if (!cat || !sky) return;
+		if (id.toLowerCase().startsWith('sat:')) {
+			pendingSat = Number(id.slice(4));
+			prefs.layers.satellites = true;
+			return;
+		}
+		sky.time = new Date(simNow());
+		sky.render();
+		const lower = id.toLowerCase();
+		const body = sky.bodies.find((b) => b.name.toLowerCase() === lower);
+		let p: Picked | null = null;
+		if (body) p = { kind: lower === 'sun' ? 'sun' : lower === 'moon' ? 'moon' : 'planet', id: lower, name: body.name, alt: body.alt, az: body.az, mag: body.mag, ra: body.ra, dec: body.dec };
+		const d = cat.dsos.find((x) => x.id.toLowerCase() === lower);
+		if (d) p = { kind: 'dso', id: d.id, name: d.name ? `${d.id} · ${d.name}` : d.id, alt: 0, az: 0, mag: typeof d.mag === 'number' ? d.mag : null, ra: d.ra, dec: d.dec, extra: { dso: d } };
+		const c = cat.constellations.find((x) => x.id.toLowerCase() === lower);
+		if (c) p = { kind: 'constellation', id: c.id, name: c.name, alt: 0, az: 0, ra: c.ra, dec: c.dec };
+		if (lower.startsWith('hip')) {
+			const hip = Number(lower.slice(3));
+			const i = cat.starHip.indexOf(hip);
+			if (i >= 0) p = { kind: 'star', id: `HIP${hip}`, name: starLabel(cat.names[String(hip)], hip), alt: 0, az: 0, mag: cat.starMag[i], ra: cat.starRa[i], dec: cat.starDec[i], extra: { hip, bv: cat.starBV[i], constellation: cat.names[String(hip)]?.c } };
+		}
+		if (p) {
+			select(p);
+			centreOn(p);
+		}
+	}
+
+	onDestroy(() => {
+		cancelAnimationFrame(raf);
+		ro?.disconnect();
+		worker?.terminate();
+	});
+
+	$effect(() => {
+		// re-sync when preferences or place change
+		JSON.stringify(prefs.layers);
+		prefs.refraction;
+		prefs.magBoost;
+		prefs.placeId;
+		app.places.length;
+		sync();
+	});
+
+	let groupsKey = $derived(prefs.satGroups.join(',') + prefs.layers.satellites);
+	let lastGroups = '';
+	$effect(() => {
+		if (groupsKey !== lastGroups) {
+			lastGroups = groupsKey;
+			loadSats();
+		}
+	});
+
+	function toggleLayer(k: keyof typeof prefs.layers) {
+		prefs.layers[k] = !prefs.layers[k];
+		savePrefs();
+	}
+
+	function toggleGroup(g: string) {
+		prefs.satGroups = prefs.satGroups.includes(g) ? prefs.satGroups.filter((x) => x !== g) : [...prefs.satGroups, g];
+		savePrefs();
+	}
+
+	const skyLabel = $derived(
+		sunAlt > -0.833 ? 'Daylight' : sunAlt > -6 ? 'Civil twilight' : sunAlt > -12 ? 'Nautical twilight' : sunAlt > -18 ? 'Astronomical twilight' : 'Full darkness'
+	);
+
+	const visibleSats = $derived(sats.filter((s) => s.alt > 0).length);
+	const litSats = $derived(sunAlt < -6 ? sats.filter((s) => s.alt > 10 && s.lit).length : 0);
+
+	function rtsFor(p: Picked): { rise: string; set: string; transit: string } | null {
+		const bodyMap: Record<string, A.Body> = { sun: A.Body.Sun, moon: A.Body.Moon, mercury: A.Body.Mercury, venus: A.Body.Venus, mars: A.Body.Mars, jupiter: A.Body.Jupiter, saturn: A.Body.Saturn, uranus: A.Body.Uranus, neptune: A.Body.Neptune };
+		const pl = place();
+		const o = new A.Observer(pl.lat, pl.lon, pl.elevation ?? 0);
+		const t = A.MakeTime(new Date(now));
+		try {
+			if (bodyMap[p.id]) {
+				const b = bodyMap[p.id];
+				const r = A.SearchRiseSet(b, o, +1, t, 1.2);
+				const s = A.SearchRiseSet(b, o, -1, t, 1.2);
+				const tr = A.SearchHourAngle(b, o, 0, t);
+				return { rise: r ? hm(r.date) : 'Does not rise', set: s ? hm(s.date) : 'Does not set', transit: `${hm(tr.time.date)} at ${tr.hor.altitude.toFixed(0)}°` };
+			}
+			if (p.ra !== undefined && p.dec !== undefined) {
+				const maxAlt = 90 - Math.abs(pl.lat - p.dec);
+				const circum = p.dec > 90 - pl.lat;
+				const never = p.dec < pl.lat - 90;
+				if (circum || never)
+					return { rise: circum ? 'Always above the horizon' : 'Never rises here', set: '', transit: `${maxAlt.toFixed(0)}° due ${pl.lat > p.dec ? 'south' : 'north'}` };
+				A.DefineStar(A.Body.Star1, p.ra / 15, p.dec, 1000);
+				const r = A.SearchRiseSet(A.Body.Star1, o, +1, t, 1.2);
+				const s = A.SearchRiseSet(A.Body.Star1, o, -1, t, 1.2);
+				const tr = A.SearchHourAngle(A.Body.Star1, o, 0, t);
+				return { rise: r ? hm(r.date) : '—', set: s ? hm(s.date) : '—', transit: `${hm(tr.time.date)} at ${tr.hor.altitude.toFixed(0)}°` };
+			}
+		} catch {
+			return null;
+		}
+		return null;
+	}
+
+	const info = $derived(selected ? rtsFor(selected) : null);
+	const objectHref = $derived.by(() => {
+		if (!selected) return null;
+		if (['sun', 'moon', 'planet', 'dso', 'star', 'constellation'].includes(selected.kind)) return `/objects/${encodeURIComponent(selected.id)}`;
+		if (selected.kind === 'sat') return `/satellites?norad=${selected.id}`;
+		return null;
+	});
+</script>
+
+<svelte:window onkeydown={keys} />
+
+<div class="sky" bind:this={wrap}>
+	<canvas
+		bind:this={canvas}
+		onpointerdown={pdown}
+		onpointermove={pmove}
+		onpointerup={pup}
+		onpointercancel={(e) => pointers.delete(e.pointerId)}
+		onwheel={wheel}
+		ondblclick={() => selected && centreOn(selected)}
+		aria-label="Interactive sky view. Drag to look around, scroll or pinch to zoom, tap an object for details."
+	></canvas>
+
+	<div class="readout">
+		<div class="time">{hm(now)}</div>
+		<div class="date">{dayLong(now)}</div>
+		<div class="meta">
+			<span class="chip" class:star={sunAlt < -18}>{skyLabel}</span>
+			<span class="chip">Stars to mag {limMag.toFixed(1)}</span>
+			{#if prefs.layers.satellites && sats.length}
+				<span class="chip">{visibleSats} satellites above horizon{litSats ? `, ${litSats} sunlit` : ''}</span>
+			{/if}
+		</div>
+		{#if satStatus && !sats.length}<p class="warn">{satStatus}</p>{/if}
+	</div>
+
+	<div class="fov">
+		<button onclick={() => zoom(0.7)} aria-label="Zoom in">+</button>
+		<span>{Math.round(fovDeg)}</span>
+		<button onclick={() => zoom(1.4)} aria-label="Zoom out">−</button>
+		<button class="g" class:on={gyro} onclick={toggleGyro} title="Point your phone at the sky" aria-label="Use device orientation">
+			<svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 2l3 7-3-1.5L9 9z" fill="currentColor" /><circle cx="12" cy="14" r="7" fill="none" stroke="currentColor" stroke-width="1.8" /></svg>
+		</button>
+	</div>
+
+	<aside class="panel-float" class:closed={!panelOpen}>
+		<div class="ptabs" role="tablist">
+			<button role="tab" aria-selected={panel === 'object'} onclick={() => ((panel = 'object'), (panelOpen = true))}>Object</button>
+			<button role="tab" aria-selected={panel === 'find'} onclick={() => ((panel = 'find'), (panelOpen = true))}>Find</button>
+			<button role="tab" aria-selected={panel === 'layers'} onclick={() => ((panel = 'layers'), (panelOpen = true))}>Layers</button>
+			<button class="collapse" onclick={() => (panelOpen = !panelOpen)} aria-label={panelOpen ? 'Hide panel' : 'Show panel'}>
+				{panelOpen ? '›' : '‹'}
+			</button>
+		</div>
+		{#if panelOpen}
+			<div class="pbody">
+				{#if panel === 'object'}
+					{#if selected}
+						<div class="obj">
+							<p class="kind">
+								{selected.kind === 'dso'
+									? DSO_TYPES[(selected.extra?.dso as any)?.type] || 'Deep-sky object'
+									: selected.kind === 'sat'
+										? 'Satellite'
+										: selected.kind === 'planet'
+											? 'Planet'
+											: selected.kind === 'constellation'
+												? 'Constellation'
+												: selected.kind === 'radiant'
+													? 'Meteor shower radiant'
+													: selected.kind === 'sun'
+														? 'Our star'
+														: selected.kind === 'moon'
+															? 'Natural satellite'
+															: 'Star'}
+							</p>
+							<h2>{selected.name}</h2>
+							<dl>
+								<dt>Altitude</dt>
+								<dd class:below={selected.alt < 0}>{selected.alt.toFixed(1)}°{selected.alt < 0 ? ' (below horizon)' : ''}</dd>
+								{#if selected.kind !== 'constellation'}
+									<dt>Azimuth</dt>
+									<dd>{selected.az.toFixed(1)}° {compass(selected.az)}</dd>
+								{/if}
+								{#if selected.mag !== undefined && selected.mag !== null}
+									<dt>Magnitude</dt>
+									<dd>{selected.mag.toFixed(1)}</dd>
+								{/if}
+								{#if selected.ra !== undefined && selected.dec !== undefined}
+									<dt>RA (J2000)</dt>
+									<dd>{raStr(selected.ra)}</dd>
+									<dt>Dec (J2000)</dt>
+									<dd>{decStr(selected.dec)}</dd>
+								{/if}
+								{#if selected.kind === 'moon' || selected.kind === 'planet'}
+									<dt>Illuminated</dt>
+									<dd>{(((selected.extra?.illumination as number) ?? 0) * 100).toFixed(0)}%</dd>
+									<dt>Distance</dt>
+									<dd>{km(((selected.extra?.distance_au as number) ?? 0) * 149597870.7)}</dd>
+								{/if}
+								{#if selected.kind === 'sat'}
+									<dt>Height</dt>
+									<dd>{km(selected.extra?.height as number)}</dd>
+									<dt>Range</dt>
+									<dd>{km(selected.extra?.range as number)}</dd>
+									<dt>Lighting</dt>
+									<dd>{selected.extra?.lit ? (sunAlt < -6 ? 'Sunlit, visible to the eye if bright enough' : 'Sunlit, but the sky is too bright') : "In Earth's shadow"}</dd>
+									<dt>Over</dt>
+									<dd>{(selected.extra?.lat as number)?.toFixed(1)}°, {(selected.extra?.lon as number)?.toFixed(1)}°</dd>
+								{/if}
+								{#if selected.kind === 'radiant'}
+									<dt>Peak rate</dt>
+									<dd>ZHR ~{selected.extra?.zhr}</dd>
+									<dt>Peak</dt>
+									<dd>{Math.abs(selected.extra?.days_from_peak as number).toFixed(1)} days {(selected.extra?.days_from_peak as number) > 0 ? 'ago' : 'away'}</dd>
+								{/if}
+								{#if info}
+									{#if info.rise}<dt>Next rise</dt>
+										<dd>{info.rise}</dd>{/if}
+									{#if info.set}<dt>Next set</dt>
+										<dd>{info.set}</dd>{/if}
+									<dt>Highest</dt>
+									<dd>{info.transit}</dd>
+								{/if}
+							</dl>
+							<div class="actions">
+								<button class="btn" onclick={() => selected && centreOn(selected)}>Centre</button>
+								<button class="btn" class:primary={follow} onclick={() => (follow = !follow)}>{follow ? 'Following' : 'Follow'}</button>
+								{#if objectHref}<a class="btn" href={objectHref}>Details</a>{/if}
+							</div>
+						</div>
+					{:else}
+						<p class="muted hint">Tap anything in the sky to see where it is, when it rises and sets, and more about it.</p>
+					{/if}
+				{:else if panel === 'find'}
+					<input class="search" placeholder="Planet, star, M42, ISS…" bind:value={query} aria-label="Search the sky" />
+					<ul class="results">
+						{#each results as r}
+							<li><button onclick={() => choose(r)}><span>{r.label}</span><small>{r.sub}</small></button></li>
+						{:else}
+							{#if query.length >= 2}<li class="muted">Nothing matches “{query}”.</li>{/if}
+						{/each}
+					</ul>
+					{#if query.length < 2}
+						<div class="quick">
+							{#each ['Moon', 'Jupiter', 'Saturn', 'Mars', 'Venus', 'M31', 'M42', 'M45', 'Polaris', 'ISS'] as q}
+								<button class="chip" onclick={() => (query = q)}>{q}</button>
+							{/each}
+						</div>
+					{/if}
+				{:else}
+					<ul class="layers">
+						{#each LAYERS as [k, label]}
+							<li>
+								<label><input type="checkbox" checked={prefs.layers[k]} onchange={() => toggleLayer(k)} /> {label}</label>
+							</li>
+						{/each}
+					</ul>
+					<h3>Satellite groups</h3>
+					<div class="groups">
+						{#each Object.entries(app.config?.all_satellite_groups ?? { stations: 'Space stations', visual: 'Brightest 100+' }) as [g, label]}
+							<button class="chip" class:on={prefs.satGroups.includes(g)} onclick={() => toggleGroup(g)}>{label}</button>
+						{/each}
+					</div>
+					<h3>Star depth</h3>
+					<label class="range">
+						<input type="range" min="-2" max="2" step="0.25" bind:value={prefs.magBoost} onchange={savePrefs} />
+						<span>{prefs.magBoost > 0 ? '+' : ''}{prefs.magBoost} mag</span>
+					</label>
+					<label><input type="checkbox" bind:checked={prefs.refraction} onchange={savePrefs} /> Atmospheric refraction</label>
+				{/if}
+			</div>
+		{/if}
+	</aside>
+
+	<div class="timeline">
+		<Timeline {now} />
+	</div>
+</div>
+
+<style>
+	.sky {
+		position: fixed;
+		inset: 0;
+		background: #050914;
+		overflow: hidden;
+	}
+	canvas {
+		display: block;
+		touch-action: none;
+		cursor: grab;
+	}
+	canvas:active {
+		cursor: grabbing;
+	}
+	.readout {
+		position: absolute;
+		top: 84px;
+		left: 24px;
+		color: #eef2ff;
+		text-shadow: 0 1px 12px rgba(0, 0, 0, 0.45);
+		pointer-events: none;
+		max-width: 46ch;
+	}
+	.time {
+		font-stretch: 125%;
+		font-weight: 300;
+		font-size: clamp(3rem, 7vw, 5.4rem);
+		line-height: 0.95;
+		letter-spacing: -0.02em;
+	}
+	.date {
+		font-stretch: 112%;
+		font-size: 1.02rem;
+		font-weight: 500;
+		margin-top: 4px;
+		opacity: 0.9;
+	}
+	.meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin-top: 12px;
+	}
+	.meta .chip {
+		background: rgba(10, 16, 36, 0.5);
+		border-color: rgba(255, 255, 255, 0.16);
+		color: #e8edff;
+		text-shadow: none;
+		backdrop-filter: blur(6px);
+	}
+	.meta .chip.star {
+		background: var(--star);
+		color: #1b2340;
+		border-color: var(--star);
+	}
+	.warn {
+		margin: 10px 0 0;
+		font-size: 0.85rem;
+		color: #ffd9a0;
+	}
+	.fov {
+		position: absolute;
+		left: 24px;
+		bottom: 150px;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 6px;
+		background: var(--glass);
+		border: 1px solid var(--rule);
+		border-radius: 999px;
+		padding: 6px;
+		box-shadow: var(--shadow);
+		color: var(--glass-ink);
+	}
+	.fov button {
+		width: 32px;
+		height: 32px;
+		border-radius: 50%;
+		border: 0;
+		background: var(--surface);
+		font-size: 1.2rem;
+		font-weight: 600;
+		display: grid;
+		place-items: center;
+	}
+	.fov button.on {
+		background: var(--star);
+		color: #1b2340;
+	}
+	.fov span {
+		font-size: 0.7rem;
+		color: var(--muted);
+	}
+	.fov span::after {
+		content: '°';
+	}
+	.panel-float {
+		position: absolute;
+		top: 84px;
+		right: 16px;
+		width: 330px;
+		max-height: calc(100% - 84px - 160px);
+		display: flex;
+		flex-direction: column;
+		background: var(--glass);
+		backdrop-filter: blur(16px) saturate(1.3);
+		-webkit-backdrop-filter: blur(16px) saturate(1.3);
+		border: 1px solid var(--rule);
+		border-radius: var(--r-l);
+		box-shadow: var(--shadow);
+		color: var(--glass-ink);
+		overflow: hidden;
+	}
+	.panel-float.closed {
+		width: auto;
+	}
+	.ptabs {
+		display: flex;
+		gap: 2px;
+		padding: 6px;
+		border-bottom: 1px solid var(--rule);
+	}
+	.panel-float.closed .ptabs {
+		border-bottom: 0;
+	}
+	.ptabs button {
+		border: 0;
+		background: none;
+		padding: 6px 12px;
+		border-radius: 999px;
+		font-weight: 560;
+		font-size: 0.88rem;
+		color: var(--ink-2);
+	}
+	.ptabs button[aria-selected='true'] {
+		background: var(--ink);
+		color: var(--paper);
+	}
+	.panel-float.closed .ptabs button[aria-selected] {
+		display: none;
+	}
+	.ptabs .collapse {
+		margin-left: auto;
+		font-size: 1.1rem;
+		padding: 2px 10px;
+	}
+	.pbody {
+		padding: 14px 16px 16px;
+		overflow-y: auto;
+	}
+	.kind {
+		margin: 0;
+		font-size: 0.82rem;
+		color: var(--muted);
+	}
+	.obj h2 {
+		font-size: 1.4rem;
+		margin: 2px 0 12px;
+	}
+	dl {
+		display: grid;
+		grid-template-columns: auto 1fr;
+		gap: 6px 14px;
+		margin: 0;
+		font-size: 0.92rem;
+	}
+	dt {
+		color: var(--muted);
+	}
+	dd {
+		margin: 0;
+		text-align: right;
+	}
+	dd.below {
+		color: var(--warn);
+	}
+	.actions {
+		display: flex;
+		gap: 8px;
+		margin-top: 16px;
+	}
+	.actions .btn {
+		text-decoration: none;
+		color: var(--ink);
+		flex: 1;
+		text-align: center;
+	}
+	.actions .btn.primary {
+		color: var(--paper);
+	}
+	.hint {
+		margin: 0;
+	}
+	.search {
+		width: 100%;
+		border: 1px solid var(--rule);
+		background: var(--surface);
+		border-radius: var(--r-s);
+		padding: 9px 12px;
+	}
+	.results {
+		list-style: none;
+		padding: 0;
+		margin: 8px 0 0;
+	}
+	.results button {
+		width: 100%;
+		text-align: left;
+		border: 0;
+		background: none;
+		padding: 8px 6px;
+		border-radius: var(--r-s);
+		display: flex;
+		flex-direction: column;
+	}
+	.results button:hover {
+		background: var(--accent-soft);
+	}
+	.results small {
+		color: var(--muted);
+	}
+	.quick,
+	.groups {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 6px;
+		margin-top: 12px;
+	}
+	.layers {
+		list-style: none;
+		padding: 0;
+		margin: 0;
+		display: grid;
+		gap: 6px;
+		font-size: 0.92rem;
+	}
+	.pbody h3 {
+		margin: 18px 0 4px;
+		font-size: 0.95rem;
+	}
+	.range {
+		display: flex;
+		gap: 10px;
+		align-items: center;
+		margin: 8px 0;
+		font-size: 0.88rem;
+	}
+	.range input {
+		flex: 1;
+	}
+	.timeline {
+		position: absolute;
+		left: 16px;
+		right: 16px;
+		bottom: 16px;
+	}
+	@media (max-width: 900px) {
+		.readout {
+			top: 70px;
+			left: 16px;
+		}
+		.panel-float {
+			top: auto;
+			bottom: 196px;
+			left: 8px;
+			right: 8px;
+			width: auto;
+			max-height: 42vh;
+		}
+		.panel-float.closed {
+			left: auto;
+		}
+		.timeline {
+			left: 8px;
+			right: 8px;
+			bottom: 64px;
+		}
+		.fov {
+			display: none;
+		}
+		.meta .chip:nth-child(n + 3) {
+			display: none;
+		}
+	}
+</style>

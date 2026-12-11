@@ -1,0 +1,10 @@
+**/node_modules
+**/.svelte-kit
+frontend/build
+frontend/scratch
+data-src
+**/__pycache__
+.git
+docs
+*.md
+!README.md
