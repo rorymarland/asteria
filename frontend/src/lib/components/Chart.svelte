@@ -96,15 +96,35 @@
 		return Array.from({ length: n + 1 }, (_, i) => lo + i * step);
 	});
 
+	// Pick the smallest tick step that leaves ~80 px per label
+	const H = 3600_000;
+	const STEPS = [H, 3 * H, 6 * H, 12 * H, 24 * H, 48 * H, 7 * 24 * H, 30 * 24 * H, 91 * 24 * H, 182 * 24 * H, 365 * 24 * H];
 	const xticks = $derived.by(() => {
 		const span = x1 - x0;
 		if (!span) return [];
-		const stepH = xDays ? 24 : span > 4 * 86400_000 ? 24 : span > 36 * 3600_000 ? 6 : span > 12 * 3600_000 ? 3 : 1;
-		const step = stepH * 3600_000;
+		const maxLabels = Math.max(2, Math.floor((width - pad.l - pad.r) / 80));
+		const step = STEPS.find((st) => span / st <= maxLabels) ?? STEPS[STEPS.length - 1];
 		const out: number[] = [];
+		if (step >= 30 * 24 * H) {
+			const d = new Date(x0);
+			d.setUTCDate(1);
+			d.setUTCHours(0, 0, 0, 0);
+			const months = Math.round(step / (30 * 24 * H));
+			while (d.getTime() <= x1) {
+				if (d.getTime() >= x0 && d.getUTCMonth() % months === 0) out.push(d.getTime());
+				d.setUTCMonth(d.getUTCMonth() + 1);
+			}
+			return out;
+		}
 		for (let t = Math.ceil(x0 / step) * step; t <= x1; t += step) out.push(t);
 		return out;
 	});
+	const tickLabel = (t: number) => {
+		const span = x1 - x0;
+		if (span > 120 * 24 * H) return new Intl.DateTimeFormat('en-GB', { month: 'short', year: '2-digit' }).format(new Date(t));
+		if (xDays || span > 2 * 24 * H) return day(t);
+		return hm(t);
+	};
 
 	const barW = $derived.by(() => {
 		const b = series.find((s) => s.kind === 'bar');
@@ -143,7 +163,7 @@
 			{/each}
 			{#each xticks as t}
 				<line x1={X(t)} x2={X(t)} y1={height - pad.b} y2={height - pad.b + 4} class="axl" />
-				<text x={X(t)} y={height - 8} text-anchor="middle" class="ax">{xDays || x1 - x0 > 4 * 86400_000 ? day(t) : hm(t)}</text>
+				<text x={X(t)} y={height - 8} text-anchor="middle" class="ax">{tickLabel(t)}</text>
 			{/each}
 			{#each hlines as h}
 				<line x1={pad.l} x2={width - pad.r} y1={Y(h.y)} y2={Y(h.y)} stroke={h.colour ?? 'var(--warn)'} stroke-dasharray="4 4" />

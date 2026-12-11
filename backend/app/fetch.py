@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -44,6 +45,14 @@ _mem: dict[str, Entry] = {}
 _locks: dict[str, asyncio.Lock] = {}
 sources: dict[str, SourceStatus] = {}
 _client: httpx.AsyncClient | None = None
+
+
+_SECRET = re.compile(r"(api_key|apikey|key|token)=[^&\s'\"]+", re.I)
+
+
+def redact(text: str) -> str:
+    """Strip API keys and tokens from URLs before they reach logs or the UI."""
+    return _SECRET.sub(r"\1=REDACTED", text)
 
 
 def register(key: str, name: str, url: str, category: str) -> None:
@@ -132,7 +141,7 @@ async def cached(
                 st.last_error = None
             return value, e.fetched, False
         except Exception as exc:  # noqa: BLE001 - upstreams fail in many ways
-            msg = f"{type(exc).__name__}: {exc}"[:300]
+            msg = redact(f"{type(exc).__name__}: {exc}")[:300]
             log.warning("fetch %s failed: %s", key, msg)
             if st:
                 st.last_error = msg
@@ -173,4 +182,4 @@ async def safe(key: str, ttl: float, producer: Callable[[], Awaitable[Any]], sou
         v, f, s = await cached(key, ttl, producer, source)
         return envelope(v, f, s)
     except Exception as exc:  # noqa: BLE001
-        return unavailable(f"{type(exc).__name__}: {exc}"[:200])
+        return unavailable(redact(f"{type(exc).__name__}: {exc}")[:200])

@@ -236,7 +236,7 @@
 			{#if obj.id === 'moon' && live?.phase !== undefined}
 				<MoonDisc phase={live.phase} size={180} illum={live.illum} />
 			{:else if wiki?.thumbnail}
-				<img class="hero" src={proxied(wiki.image || wiki.thumbnail)} alt={obj.name} />
+				<img class="hero" src={proxied(wiki.thumbnail.replace(/\/\d+px-/, '/640px-'))} alt={obj.name} onerror={(e) => ((e.currentTarget as HTMLImageElement).style.display = 'none')} />
 			{/if}
 		</div>
 
@@ -248,9 +248,15 @@
 					<div class="stat"><span class="v">{(live.mag ?? obj.mag).toFixed(1)}</span><span class="l">Magnitude</span></div>
 				{/if}
 				{#if rts}
-					<div class="stat"><span class="v">{rts.rise ? hm(rts.rise) : '—'}</span><span class="l">{rts.rise ? `Next rise, ${relative(rts.rise, now)}` : 'Does not rise'}</span></div>
+					{#if !rts.rise && !rts.set}
+						<div class="stat"><span class="v">{live.alt > 0 ? 'Always up' : 'Never up'}</span><span class="l">{live.alt > 0 ? 'Circumpolar from here: never sets' : 'Never rises from here'}</span></div>
+					{:else}
+						<div class="stat"><span class="v">{rts.rise ? hm(rts.rise) : '—'}</span><span class="l">{rts.rise ? `Next rise, ${relative(rts.rise, now)}` : 'Does not rise'}</span></div>
+					{/if}
 					<div class="stat"><span class="v">{hm(rts.transit)}</span><span class="l">Next highest point, {rts.transitAlt.toFixed(0)}°</span></div>
-					<div class="stat"><span class="v">{rts.set ? hm(rts.set) : '—'}</span><span class="l">{rts.set ? `Next set, ${relative(rts.set, now)}` : 'Does not set'}</span></div>
+					{#if rts.rise || rts.set}
+						<div class="stat"><span class="v">{rts.set ? hm(rts.set) : '—'}</span><span class="l">{rts.set ? `Next set, ${relative(rts.set, now)}` : 'Does not set'}</span></div>
+					{/if}
 				{/if}
 			</section>
 		{/if}

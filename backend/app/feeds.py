@@ -20,15 +20,16 @@ R = fetch.register
 R("swpc:kp", "NOAA SWPC – Planetary K-index", f"{SWPC}/products/noaa-planetary-k-index.json", "Space weather")
 R("swpc:kp1m", "NOAA SWPC – 1-minute estimated Kp", f"{SWPC}/json/planetary_k_index_1m.json", "Space weather")
 R("swpc:kpf", "NOAA SWPC – Kp forecast", f"{SWPC}/products/noaa-planetary-k-index-forecast.json", "Space weather")
-R("swpc:plasma", "NOAA SWPC – Solar wind plasma (DSCOVR/ACE)", f"{SWPC}/products/solar-wind/plasma-1-day.json", "Space weather")
-R("swpc:mag", "NOAA SWPC – Interplanetary magnetic field", f"{SWPC}/products/solar-wind/mag-1-day.json", "Space weather")
+R("swpc:plasma", "NOAA SWPC – Real-time solar wind (SWFO-L1/IMAP)", f"{SWPC}/json/rtsw/rtsw_wind_1m.json", "Space weather")
+R("swpc:mag", "NOAA SWPC – Real-time interplanetary magnetic field", f"{SWPC}/json/rtsw/rtsw_mag_1m.json", "Space weather")
+R("swpc:summary", "NOAA SWPC – Solar wind summary", f"{SWPC}/products/summary/", "Space weather")
 R("swpc:xray", "NOAA SWPC – GOES X-ray flux", f"{SWPC}/json/goes/primary/xrays-1-day.json", "Space weather")
 R("swpc:scales", "NOAA SWPC – R/S/G scales", f"{SWPC}/products/noaa-scales.json", "Space weather")
 R("swpc:alerts", "NOAA SWPC – Alerts and warnings", f"{SWPC}/products/alerts.json", "Space weather")
 R("swpc:ovation", "NOAA SWPC – OVATION aurora model", f"{SWPC}/json/ovation_aurora_latest.json", "Aurora")
 R("swpc:cycle", "NOAA SWPC – Solar cycle indices", f"{SWPC}/json/solar-cycle/observed-solar-cycle-indices.json", "Space weather")
 R("aurorawatch", "AuroraWatch UK (Lancaster University)", "https://aurorawatch-api.lancs.ac.uk/0.2/status/", "Aurora")
-R("donki", "NASA DONKI – CMEs, flares, storms", "https://api.nasa.gov/DONKI/", "Space weather")
+R("donki", "NASA DONKI – CMEs, flares, storms", "https://kauai.ccmc.gsfc.nasa.gov/DONKI/", "Space weather")
 R("apod", "NASA Astronomy Picture of the Day", "https://api.nasa.gov/planetary/apod", "Imagery")
 R("epic", "NASA EPIC – Earth from DSCOVR", "https://epic.gsfc.nasa.gov/api/natural", "Imagery")
 R("ll2", "The Space Devs – Launch Library 2", "https://ll.thespacedevs.com/", "Launches")
@@ -84,13 +85,51 @@ async def _swpc(key: str, path: str, ttl: float):
     return await fetch.safe(key, ttl, lambda: fetch.get_json(f"{SWPC}{path}"), key)
 
 
+async def _rtsw(path: str, fields: dict[str, str], hours: int = 24, step_min: int = 5) -> list[dict]:
+    """Real-time solar wind: newest-first rows from several spacecraft. Keep the active
+    spacecraft, the last `hours`, one point every `step_min` minutes, oldest first."""
+    data = await fetch.get_json(f"{SWPC}{path}")
+    rows_ = [r for r in data if isinstance(r, dict) and r.get("active")]
+    if not rows_:
+        rows_ = [r for r in data if isinstance(r, dict)]
+    rows_.sort(key=lambda r: r.get("time_tag", ""))
+    if not rows_:
+        raise ValueError("no solar wind rows")
+    cutoff = (datetime.fromisoformat(rows_[-1]["time_tag"][:19]) - timedelta(hours=hours)).isoformat()
+    out, last_bucket = [], None
+    for r in rows_:
+        t = r.get("time_tag", "")[:19]
+        if t < cutoff:
+            continue
+        bucket = t[:15] + str(int(t[15]) // step_min * step_min if step_min < 10 else 0)
+        if bucket == last_bucket:
+            continue
+        last_bucket = bucket
+        out.append({"time": t + "Z", **{new: num(r.get(old)) for old, new in fields.items()}})
+    return out
+
+
+async def _wind_summary() -> dict:
+    async def produce():
+        sp, mg = await asyncio.gather(fetch.get_json(f"{SWPC}/products/summary/solar-wind-speed.json"),
+                                      fetch.get_json(f"{SWPC}/products/summary/solar-wind-mag-field.json"))
+        sp = sp[0] if isinstance(sp, list) and sp else sp or {}
+        mg = mg[0] if isinstance(mg, list) and mg else mg or {}
+        return {"speed": num(sp.get("proton_speed")), "bz": num(mg.get("bz_gsm")), "bt": num(mg.get("bt")),
+                "time": sp.get("time_tag")}
+
+    r = await fetch.safe("swpc:summary", 60, produce, "swpc:summary")
+    return r["data"] or {}
+
+
 async def space_weather() -> dict:
     (kp, kp1m, kpf, plasma, mag, xray, scales, alerts, cycle) = await asyncio.gather(
         _swpc("swpc:kp", "/products/noaa-planetary-k-index.json", 600),
         _swpc("swpc:kp1m", "/json/planetary_k_index_1m.json", 120),
         _swpc("swpc:kpf", "/products/noaa-planetary-k-index-forecast.json", 1800),
-        _swpc("swpc:plasma", "/products/solar-wind/plasma-1-day.json", 120),
-        _swpc("swpc:mag", "/products/solar-wind/mag-1-day.json", 120),
+        fetch.safe("swpc:plasma", 900, lambda: _rtsw("/json/rtsw/rtsw_wind_1m.json",
+                   {"proton_speed": "speed", "proton_density": "density", "proton_temperature": "temperature"}), "swpc:plasma"),
+        fetch.safe("swpc:mag", 900, lambda: _rtsw("/json/rtsw/rtsw_mag_1m.json", {"bz_gsm": "bz_gsm", "bt": "bt"}), "swpc:mag"),
         _swpc("swpc:xray", "/json/goes/primary/xrays-1-day.json", 120),
         _swpc("swpc:scales", "/products/noaa-scales.json", 600),
         _swpc("swpc:alerts", "/products/alerts.json", 600),
@@ -118,8 +157,9 @@ async def space_weather() -> dict:
             out.append({"time": iso_tag(r.get("time_tag")), **{f: num(r.get(f)) for f in fields}})
         return out
 
-    wind = series(plasma["data"], ["density", "speed", "temperature"])
-    imf = series(mag["data"], ["bz_gsm", "bt"])
+    wind = plasma["data"] or []
+    imf = mag["data"] or []
+    summary = await _wind_summary()
 
     def latest(lst, key):
         for r in reversed(lst):
@@ -142,20 +182,24 @@ async def space_weather() -> dict:
     alert_list = []
     for a in (alerts["data"] or [])[:15] if isinstance(alerts["data"], list) else []:
         msg = a.get("message", "")
-        head = next((ln.strip() for ln in msg.splitlines() if ln.strip().startswith(("ALERT", "WARNING", "WATCH", "SUMMARY", "EXTENDED"))), "")
+        head = next((ln.strip() for ln in msg.splitlines()
+                     if re.match(r"^(CONTINUED |EXTENDED |CANCEL )?(ALERT|WARNING|WATCH|SUMMARY)\b", ln.strip())), "")
         alert_list.append({"issued": iso_tag(a.get("issue_datetime", "")), "id": a.get("product_id"),
                            "headline": head or msg.strip().splitlines()[0] if msg.strip() else "", "message": msg})
 
     ssn = []
     for r in rows(cycle["data"])[-36:]:
-        ssn.append({"month": r.get("time-tag"), "ssn": num(r.get("ssn")), "smoothed": num(r.get("smoothed_ssn"))})
+        sm = num(r.get("smoothed_ssn"))
+        ssn.append({"month": r.get("time-tag"), "ssn": num(r.get("ssn")),
+                    "smoothed": sm if sm is not None and sm >= 0 else None})
 
     stale = any(x.get("stale") for x in (kp, plasma, mag, xray))
     return {
         "kp": {"now": kp_now, "series": kp_series[-56:], "forecast": forecast},
         "solar_wind": {
-            "speed": latest(wind, "speed"), "density": latest(wind, "density"),
-            "bz": latest(imf, "bz_gsm"), "bt": latest(imf, "bt"),
+            "speed": summary.get("speed") or latest(wind, "speed"), "density": latest(wind, "density"),
+            "bz": summary.get("bz") if summary.get("bz") is not None else latest(imf, "bz_gsm"),
+            "bt": summary.get("bt") or latest(imf, "bt"),
             "series": wind[-150:], "imf": imf[-150:],
         },
         "xray": {"now": xnow, "class": flare_class(xnow), "max24h": xmax, "max_class": flare_class(xmax),
@@ -219,18 +263,33 @@ async def aurorawatch() -> dict:
     return await fetch.safe("aurorawatch", 180, produce, "aurorawatch")
 
 
+async def _donki_get(kind: str, start: str, end: str) -> list:
+    """One DONKI feed: CCMC's own keyless web service, then NASA's API gateway."""
+    last: Exception | None = None
+    for url, params in (
+        (f"https://kauai.ccmc.gsfc.nasa.gov/DONKI/WS/get/{kind}", {"startDate": start, "endDate": end}),
+        (f"https://api.nasa.gov/DONKI/{kind}", {"startDate": start, "endDate": end, "api_key": settings.nasa_api_key}),
+    ):
+        try:
+            data = await fetch.get_json(url, params=params)
+            return data or []
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+    raise last  # type: ignore[misc]
+
+
 async def donki() -> dict:
-    ttl = 4 * 3600 if settings.nasa_key_is_demo else 1800
+    ttl = 1800
     end = datetime.now(timezone.utc).date()
-    start = end - timedelta(days=14)
-    params = {"startDate": start.isoformat(), "endDate": end.isoformat(), "api_key": settings.nasa_api_key}
+    start = (end - timedelta(days=14)).isoformat()
+    end_s = end.isoformat()
 
     async def produce():
-        cme, flr, gst = await asyncio.gather(
-            fetch.get_json("https://api.nasa.gov/DONKI/CME", params=params),
-            fetch.get_json("https://api.nasa.gov/DONKI/FLR", params=params),
-            fetch.get_json("https://api.nasa.gov/DONKI/GST", params=params),
-        )
+        res = await asyncio.gather(*(_donki_get(k, start, end_s) for k in ("CME", "FLR", "GST")),
+                                   return_exceptions=True)
+        if all(isinstance(r, Exception) for r in res):
+            raise res[0]  # type: ignore[misc]
+        cme, flr, gst = (r if not isinstance(r, Exception) else None for r in res)
         cmes = []
         for c in (cme or [])[-20:]:
             an = next((a for a in (c.get("cmeAnalyses") or []) if a.get("isMostAccurate")), None) or \
@@ -252,7 +311,8 @@ async def donki() -> dict:
         storms = [{"id": g.get("gstID"), "start": g.get("startTime"),
                    "kp_max": max((num(k.get("kpIndex")) or 0 for k in (g.get("allKpIndex") or [])), default=None),
                    "link": g.get("link")} for g in (gst or [])]
-        return {"cmes": list(reversed(cmes)), "flares": list(reversed(flares)), "storms": list(reversed(storms))}
+        return {"cmes": list(reversed(cmes)), "flares": list(reversed(flares)), "storms": list(reversed(storms)),
+                "partial": [k for k, r in zip(("CME", "FLR", "GST"), res) if isinstance(r, Exception)]}
 
     return await fetch.safe("donki", ttl, produce, "donki")
 
@@ -388,12 +448,35 @@ async def people_in_space() -> dict:
 
 async def apod() -> dict:
     async def produce():
-        d = await fetch.get_json("https://api.nasa.gov/planetary/apod",
-                                 params={"api_key": settings.nasa_api_key, "thumbs": "true"})
-        return {k: d.get(k) for k in ("date", "title", "explanation", "url", "hdurl", "media_type",
-                                      "copyright", "thumbnail_url")}
+        try:
+            d = await fetch.get_json("https://api.nasa.gov/planetary/apod",
+                                     params={"api_key": settings.nasa_api_key, "thumbs": "true"})
+            return {k: d.get(k) for k in ("date", "title", "explanation", "url", "hdurl", "media_type",
+                                          "copyright", "thumbnail_url")}
+        except Exception:  # noqa: BLE001 - the API gateway is often down; the site itself rarely is
+            return await _apod_from_site()
 
     return await fetch.safe("apod", 6 * 3600, produce, "apod")
+
+
+async def _apod_from_site() -> dict:
+    base = "https://apod.nasa.gov/apod/"
+    html = await fetch.get_text(base + "astropix.html")
+    strip = lambda t: re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", t or "")).strip()  # noqa: E731
+    img = re.search(r'<a href="(image/[^"]+)"[^>]*>\s*<img[^>]+src="(image/[^"]+)"', html, re.I)
+    video = re.search(r'<iframe[^>]+src="([^"]+)"', html, re.I)
+    title = re.search(r"<center>\s*<b>(.*?)</b>", html, re.I | re.S)
+    expl = re.search(r"<b>\s*Explanation:\s*</b>(.*?)<p>\s*<center>", html, re.I | re.S)
+    date = re.search(r"(\d{4}) (January|February|March|April|May|June|July|August|September|October|November|December) (\d{1,2})", html)
+    iso = None
+    if date:
+        iso = datetime.strptime(" ".join(date.groups()), "%Y %B %d").date().isoformat()
+    return {"date": iso or datetime.now(timezone.utc).date().isoformat(),
+            "title": strip(title.group(1)) if title else "Astronomy Picture of the Day",
+            "explanation": strip(expl.group(1)) if expl else "",
+            "url": base + img.group(2) if img else (video.group(1) if video else base + "astropix.html"),
+            "hdurl": base + img.group(1) if img else None,
+            "media_type": "image" if img else "video", "copyright": None, "thumbnail_url": None}
 
 
 async def epic() -> dict:
@@ -539,7 +622,7 @@ async def image(key: str, url: str | None = None, ttl: float = 900) -> tuple[byt
             return data, ct
         except Exception as exc:  # noqa: BLE001
             if st:
-                st.last_error, st.last_error_at = f"{key}: {exc}"[:300], time.time()
+                st.last_error, st.last_error_at = fetch.redact(f"{key}: {exc}")[:300], time.time()
             if path.exists():
                 return path.read_bytes(), (meta[1] if meta else "image/jpeg")
             return None

@@ -114,7 +114,7 @@ def compute_passes(sats: list[dict], lat: float, lon: float, elev: float, days: 
                 sun_alt = observer.at(t).observe(SUN).apparent().altaz()[0].degrees
                 cur["sunlit"] = sunlit
                 cur["sun_alt"] = round(float(sun_alt), 1)
-                cur["visible"] = sunlit and sun_alt < -6
+                cur["visible"] = bool(sunlit and float(sun_alt) < -6)
                 # phase angle Sun–satellite–observer
                 sat_pos = (EARTH + sat).at(t)
                 to_sun = sat_pos.observe(SUN).position.km
@@ -124,8 +124,8 @@ def compute_passes(sats: list[dict], lat: float, lon: float, elev: float, days: 
                 cur["mag"] = _magnitude(s["norad"], float(dist.km), math.acos(max(-1, min(1, cosang))))
             elif k == 2 and "max" in cur:
                 cur["set"] = point
-                cur["duration_s"] = round((t - ts.from_datetime(
-                    datetime.fromisoformat(cur["rise"]["time"].replace("Z", "+00:00")))) * 86400)
+                cur["duration_s"] = int(round((t - ts.from_datetime(
+                    datetime.fromisoformat(cur["rise"]["time"].replace("Z", "+00:00")))) * 86400))
                 if cur["visible"] or not visible_only:
                     out.append({"name": s["name"], "norad": s["norad"], "group": s["group"], **cur})
                 cur = {}

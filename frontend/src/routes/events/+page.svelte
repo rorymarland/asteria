@@ -58,7 +58,8 @@
 					title: `${x.rocket ?? 'Launch'}: ${x.mission ?? x.name}`,
 					time: x.net,
 					detail: [x.provider, x.location, x.orbit ? `to ${x.orbit}` : '', x.status_name].filter(Boolean).join(' · '),
-					importance: 2
+					// crewed flights are highlights; routine launches show when highlights are off
+					importance: /human|crew/i.test(`${x.mission_type ?? ''} ${x.name}`) || /shenzhou|soyuz ms|crew dragon|starliner/i.test(x.name) ? 3 : 1
 				}));
 			else pushNote('Launch schedule unavailable (Launch Library 2 could not be reached).');
 			const E = l.value.events;

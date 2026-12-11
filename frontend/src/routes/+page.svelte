@@ -308,7 +308,7 @@
 		}
 		for (const m of satMeta) {
 			if (out.length >= 50) break;
-			if (m.name.toLowerCase().includes(q) || String(m.norad) === q)
+			if (m.name.toLowerCase().includes(q) || String(m.norad) === q || (q === 'iss' && m.norad === 25544))
 				out.push({
 					label: m.name,
 					sub: `Satellite · NORAD ${m.norad}`,
@@ -318,7 +318,14 @@
 					}
 				});
 		}
-		return out;
+		// Rank: exact name, then prefix, then word start, then anywhere; satellites win ties for short queries
+		const rank = (e: Entry) => {
+			const l = e.label.toLowerCase();
+			const words = l.split(/[^a-z0-9]+/);
+			const iss = q === 'iss' && e.sub.includes('25544');
+			return iss ? -1 : l === q || words.includes(q) ? 0 : l.startsWith(q) ? 1 : words.some((w) => w.startsWith(q)) ? 2 : 3;
+		};
+		return out.map((e, i) => ({ e, r: rank(e), i })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.e);
 	});
 
 	function choose(e: Entry) {

@@ -24,7 +24,7 @@
 		}
 		api('/api/conditions', {}, true).then((r) => (cond = r)).catch(() => {});
 		api('/api/aurora', {}, true).then((r) => (aurora = r)).catch(() => {});
-		api('/api/satellites/passes', { days: 2 }, true).then((r) => (passes = r)).catch(() => {});
+		api('/api/satellites/passes', { days: 2 }, true).then((r) => (passes = r)).catch(() => (passes = { passes: [], error: 'failed' }));
 		api('/api/showers').then((r) => (showers = r)).catch(() => {});
 		const mid = night.windows?.astronomical?.[0]?.start || night.sunset;
 		api('/api/moon', { t: mid }).then((r) => (moonImg = r)).catch(() => {});
@@ -91,7 +91,9 @@
 				? `No full darkness tonight: the Sun stays above −18°. The darkest stretch is nautical twilight from ${hm(naut.start)} to ${hm(naut.end)}.`
 				: 'No real darkness tonight: twilight lasts all night at this time of year.';
 		}
-		let s = `${astro.hours.toFixed(1)} hours of full darkness, from ${hm(astro.start)} to ${hm(astro.end)}.`;
+		const tw = night.twilight.astronomical;
+		const hours = tw.dusk && tw.dawn ? (t(tw.dawn) - t(tw.dusk)) / 3600_000 : astro.hours;
+		let s = `${hours.toFixed(1)} hours of full darkness, from ${hm(tw.dusk ?? astro.start)} to ${hm(tw.dawn ?? astro.end)}.`;
 		const ml = moonless.reduce((a: number, b: any) => a + b.hours, 0);
 		if (ml >= astro.hours - 0.2) s += ` The Moon is out of the way all night.`;
 		else if (ml > 0.5) s += ` ${ml.toFixed(1)} of those hours are moonless (${moonless.map((m: any) => `${hm(m.start)}–${hm(m.end)}`).join(', ')}).`;
@@ -123,6 +125,8 @@
 		return d.filter((r: any) => t(r.time) >= a && t(r.time) <= b);
 	});
 
+	// 7Timer! cloud cover classes 1–9
+	const CLOUD = ['', '0–6%', '6–19%', '19–31%', '31–44%', '44–56%', '56–69%', '69–81%', '81–94%', '94–100%'];
 	const SEEING = ['', '<0.5″', '0.5–0.75″', '0.75–1″', '1–1.25″', '1.25–1.5″', '1.5–2″', '2–2.5″', '>2.5″'];
 	const TRANSP = ['', '<0.3', '0.3–0.4', '0.4–0.5', '0.5–0.6', '0.6–0.7', '0.7–0.85', '0.85–1', '>1'];
 	const scoreColour = (v: number, good: number, bad: number) => (v <= good ? 'var(--good)' : v >= bad ? 'var(--bad)' : 'var(--warn)');
@@ -244,7 +248,7 @@
 								{#each astroRows as r}
 									<tr>
 										<td>{hm(r.time)}</td>
-										<td style:color={scoreColour(r.cloud, 2, 6)}>{r.cloud * 11 - 11}–{Math.min(100, r.cloud * 11)}%</td>
+										<td style:color={scoreColour(r.cloud, 2, 6)}>{CLOUD[r.cloud] ?? '—'}</td>
 										<td style:color={scoreColour(r.seeing, 3, 6)}>{SEEING[r.seeing] ?? '—'}</td>
 										<td style:color={scoreColour(r.transparency, 3, 6)}>{TRANSP[r.transparency] ?? '—'} mag</td>
 										<td>{r.wind}/8</td>

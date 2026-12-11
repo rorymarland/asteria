@@ -158,7 +158,7 @@
 		</div>
 		<div class="panel">
 			<h3>Sunspot number, last three years</h3>
-			<Chart series={[{ name: 'Monthly', colour: '#c9a227', kind: 'bar', points: ssn }, { name: 'Smoothed', colour: '#1b2340', points: ssnSm }]} height={180} yMin={0} xDays />
+			<Chart series={[{ name: 'Monthly', colour: '#c9a227', kind: 'bar', points: ssn }, { name: 'Smoothed', colour: '#1b2340', points: ssnSm }]} height={180} yMin={0} />
 		</div>
 	</section>
 

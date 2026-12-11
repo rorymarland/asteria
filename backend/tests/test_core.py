@@ -69,4 +69,51 @@ def test_tle_parse_and_passes():
     sats[0]["l1"] = l1
     p = satellites.compute_passes(sats, *EDI, 3, 10, visible_only=False)
     assert p, "ISS passes over Edinburgh several times a day"
+    import json
+    json.dumps(p)  # the API serialises this; NumPy types would fail here
     assert all(x["max"]["alt"] >= 10 for x in p)
+
+
+def test_redact_keys():
+    from app import fetch
+    msg = fetch.redact("error for url 'https://api.nasa.gov/DONKI/FLR?startDate=1&api_key=SECRET123&x=1'")
+    assert "SECRET123" not in msg and "api_key=REDACTED" in msg
+
+
+def test_alert_headline_continued():
+    import re
+    line = "CONTINUED ALERT: Electron 2MeV Integral Flux exceeded 1000pfu"
+    assert re.match(r"^(CONTINUED |EXTENDED |CANCEL )?(ALERT|WARNING|WATCH|SUMMARY)\b", line)
+
+
+def test_rtsw_active_spacecraft_and_order(monkeypatch):
+    import asyncio
+    rows = [
+        {"time_tag": "2026-12-11T17:39:00", "active": True, "source": "SOLAR1", "proton_speed": 445.4, "proton_density": 1.81, "proton_temperature": 150229},
+        {"time_tag": "2026-12-11T17:38:11", "active": False, "source": "IMAP", "proton_speed": 422.8, "proton_density": 3.91, "proton_temperature": 86036},
+        {"time_tag": "2026-12-11T17:30:00", "active": True, "source": "SOLAR1", "proton_speed": 440.0, "proton_density": 2.0, "proton_temperature": 140000},
+    ]
+
+    async def fake(url, params=None, headers=None):
+        return rows
+
+    monkeypatch.setattr(feeds.fetch, "get_json", fake)
+    out = asyncio.run(feeds._rtsw("/x", {"proton_speed": "speed", "proton_density": "density"}))
+    assert [o["speed"] for o in out] == [440.0, 445.4], "oldest first, inactive spacecraft dropped"
+
+
+def test_apod_site_parser(monkeypatch):
+    import asyncio
+    html = """<center><h1> Astronomy Picture of the Day </h1><p>2026 December 11<br>
+<a href="image/2612/Nebula_big.jpg"><IMG SRC="image/2612/Nebula_1024.jpg" alt="x"></a></center>
+<center><b> A Nebula in Winter </b> <br><b> Image Credit: </b> Someone</center>
+<p> <b> Explanation: </b> Gas and <a href="x">dust</a> glow.<p> <center>"""
+
+    async def fake(url, params=None):
+        return html
+
+    monkeypatch.setattr(feeds.fetch, "get_text", fake)
+    a = asyncio.run(feeds._apod_from_site())
+    assert a["title"] == "A Nebula in Winter" and a["date"] == "2026-12-11"
+    assert a["url"].endswith("Nebula_1024.jpg") and a["hdurl"].endswith("Nebula_big.jpg")
+    assert a["explanation"] == "Gas and dust glow."
