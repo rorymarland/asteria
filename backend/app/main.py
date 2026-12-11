@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import astro, events, feeds, fetch, locations, satellites
+from . import astro, events, feeds, fetch, horizon, locations, satellites
 from .config import settings
 
 __version__ = "0.1.0"
@@ -61,6 +61,8 @@ async def warm_loop() -> None:
                          feeds.epic(), feeds.spaceflight_events()]
                 jobs += [satellites.tle_group(g) for g in H.satellite_groups]
             await asyncio.gather(*jobs, return_exceptions=True)
+            if tick == 0:
+                await horizon_api(None, None, None)
             if tick % 6 == 0:
                 await passes(None, None, None, None, "stations,visual", False)
                 await events_api(None, None, None, 365)
@@ -208,6 +210,15 @@ async def events_api(lat: float | None = None, lon: float | None = None, elev: f
 @app.get("/api/showers")
 async def showers():
     return {"showers": events.SHOWERS, "active": events.active_showers(datetime.now(timezone.utc))}
+
+
+# ------------------------------------------------------------------ local horizon
+
+@app.get("/api/horizon")
+async def horizon_api(lat: float | None = None, lon: float | None = None, elev: float | None = None):
+    la, lo, el = loc_args(lat, lon, elev)
+    # NumPy releases the GIL for the heavy array work, so a thread is enough here
+    return await horizon.horizon(round(la, 4), round(lo, 4), el, asyncio.to_thread)
 
 
 # ------------------------------------------------------------------ satellites

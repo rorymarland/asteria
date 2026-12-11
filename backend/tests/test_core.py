@@ -117,3 +117,42 @@ def test_apod_site_parser(monkeypatch):
     assert a["title"] == "A Nebula in Winter" and a["date"] == "2026-12-11"
     assert a["url"].endswith("Nebula_1024.jpg") and a["hdurl"].endswith("Nebula_big.jpg")
     assert a["explanation"] == "Gas and dust glow."
+
+
+def test_horizon_profile_synthetic_hill():
+    """A 300 m hill 5 km due east should rise ~3.4° on the eastern skyline, flat elsewhere."""
+    import math
+    import numpy as np
+    from app import horizon as hz
+
+    lat, lon = 55.95, -3.19
+    z = hz.ZOOM
+    cx, cy = hz._tile_xy(lat, lon, z)
+    ox, oy = int(cx // 256 - 10) * 256, int(cy // 256 - 10) * 256
+    size = 21 * 256
+    n = 2 ** z * 256
+    xs = (np.arange(size) + ox + 0.5)
+    ys = (np.arange(size) + oy + 0.5)
+    lons = xs / n * 360 - 180
+    lats = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * ys / n))))
+    LA, LO = np.meshgrid(lats, lons, indexing="ij")
+    hill_lon = lon + math.degrees(5000 / (hz.EARTH_R * math.cos(math.radians(lat))))
+    dx = (LO - hill_lon) * 111320 * math.cos(math.radians(lat))
+    dy = (LA - lat) * 111320
+    mosaic = (300 * np.exp(-(dx ** 2 + dy ** 2) / (2 * 400 ** 2))).astype(np.float32)
+    dem = {"mosaic": mosaic, "ox": ox, "oy": oy, "zoom": z, "tiles": 0}
+
+    p = hz.profile(dem, lat, lon, 0)
+    east = p["alt"][int(90 / hz.AZ_STEP)]
+    west = p["alt"][int(270 / hz.AZ_STEP)]
+    expected = math.degrees(math.atan((300 - hz.EYE_HEIGHT - 5000 ** 2 / (2 * hz.R_EFF)) / 5000))
+    assert abs(east - expected) < 0.25, (east, expected)
+    assert west < 0.05
+    assert 4500 < p["dist_m"][int(90 / hz.AZ_STEP)] < 5500
+
+    raw = [{"name": "Test Hill", "kind": "peak", "lat": lat, "lon": hill_lon, "ele": 300, "height": None},
+           {"name": "Hidden Mast", "kind": "mast", "lat": lat, "lon": lon + math.degrees(12000 / (hz.EARTH_R * math.cos(math.radians(lat)))), "ele": None, "height": 20}]
+    lms = hz.place_landmarks(raw, dem, p, lat, lon)
+    names = [x["name"] for x in lms]
+    assert "Test Hill" in names and "Hidden Mast" not in names
+    assert abs(lms[0]["az"] - 90) < 0.5

@@ -6,3 +6,4 @@ skyfield==1.55
 skyfield-data==7.0.0
 astronomy-engine==2.1.19
 numpy==2.5.3
+pillow==13.0.0

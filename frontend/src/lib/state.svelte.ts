@@ -28,6 +28,10 @@ export interface Layers {
 	horizon: boolean;
 	atmosphere: boolean;
 	radiants: boolean;
+	terrain: boolean;
+	landmarks: boolean;
+	bearings: boolean;
+	seeThrough: boolean;
 }
 
 export interface Prefs {
@@ -58,7 +62,11 @@ const DEFAULT: Prefs = {
 		ecliptic: true,
 		horizon: true,
 		atmosphere: true,
-		radiants: true
+		radiants: true,
+		terrain: true,
+		landmarks: true,
+		bearings: true,
+		seeThrough: false
 	},
 	satGroups: ['stations', 'visual'],
 	magBoost: 0,

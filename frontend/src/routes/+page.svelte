@@ -38,6 +38,10 @@
 	const LAYERS: [keyof typeof prefs.layers, string][] = [
 		['atmosphere', 'Daylight and twilight'],
 		['horizon', 'Ground and compass points'],
+		['terrain', 'Real skyline (hills, 50 km)'],
+		['landmarks', 'Landmarks on the skyline'],
+		['bearings', 'Bearing ticks every 10°'],
+		['seeThrough', 'See through the ground'],
 		['constellations', 'Constellation lines'],
 		['constellationNames', 'Constellation names'],
 		['starNames', 'Star names'],
@@ -94,6 +98,31 @@
 			sun: [sv.x / len, sv.y / len, sv.z / len],
 			track: selected?.kind === 'sat' ? Number(selected.id) : undefined
 		});
+	}
+
+	let skylineInfo = $state('');
+	let skylineKey = '';
+	async function loadSkyline() {
+		const p = place();
+		const key = `${p.lat},${p.lon},${p.elevation}`;
+		if (key === skylineKey) return;
+		skylineKey = key;
+		skylineInfo = 'Working out your skyline…';
+		try {
+			const r = await api('/api/horizon', {}, true);
+			if (r.data) {
+				if (sky) sky.skyline = r.data;
+				const top = r.data.max_alt;
+				skylineInfo = `Skyline from elevation data within ${r.data.radius_km} km: highest point ${top.toFixed(1)}°, ${r.data.landmarks.length} landmarks.`;
+			} else {
+				if (sky) sky.skyline = null;
+				skylineInfo = 'Skyline unavailable: elevation data could not be fetched.';
+			}
+		} catch {
+			skylineInfo = 'Skyline unavailable.';
+			skylineKey = '';
+		}
+		dirty = true;
 	}
 
 	async function loadSats() {
@@ -191,7 +220,7 @@
 		follow = false;
 		const k = sky.view.fov / Math.min(sky.w, sky.h);
 		sky.view.az = (sky.view.az - dx * k * 1.1 + 360) % 360;
-		sky.view.alt = Math.max(-30, Math.min(90, sky.view.alt + dy * k * 1.1));
+		sky.view.alt = Math.max(-90, Math.min(90, sky.view.alt + dy * k * 1.1));
 		dirty = true;
 	}
 	function pup(e: PointerEvent) {
@@ -219,7 +248,7 @@
 		if (e.key === 'ArrowLeft') sky.view.az = (sky.view.az - s + 360) % 360;
 		else if (e.key === 'ArrowRight') sky.view.az = (sky.view.az + s) % 360;
 		else if (e.key === 'ArrowUp') sky.view.alt = Math.min(90, sky.view.alt + s);
-		else if (e.key === 'ArrowDown') sky.view.alt = Math.max(-30, sky.view.alt - s);
+		else if (e.key === 'ArrowDown') sky.view.alt = Math.max(-90, sky.view.alt - s);
 		else if (e.key === '+' || e.key === '=') zoom(0.85);
 		else if (e.key === '-') zoom(1.18);
 		else if (e.key === 'Escape') select(null);
@@ -243,7 +272,7 @@
 		const loc = sky.locate(p);
 		if (!loc) return;
 		const from = { ...sky.view };
-		const to = { az: loc.az, alt: Math.max(-10, Math.min(88, loc.alt)), fov: Math.min(from.fov, p.kind === 'constellation' ? 50 : 40) };
+		const to = { az: loc.az, alt: Math.max(prefs.layers.seeThrough ? -88 : -10, Math.min(88, loc.alt)), fov: Math.min(from.fov, p.kind === 'constellation' ? 50 : 40) };
 		let dAz = ((to.az - from.az + 540) % 360) - 180;
 		const t0 = performance.now();
 		const anim = () => {
@@ -362,7 +391,7 @@
 		const heading = (e as any).webkitCompassHeading ?? (e.alpha !== null ? (360 - e.alpha) % 360 : null);
 		if (heading === null) return;
 		sky.view.az = heading;
-		sky.view.alt = Math.max(-30, Math.min(90, e.beta - 90));
+		sky.view.alt = Math.max(-90, Math.min(90, e.beta - 90));
 		dirty = true;
 	}
 
@@ -489,6 +518,7 @@
 		prefs.placeId;
 		app.places.length;
 		sync();
+		loadSkyline();
 	});
 
 	let groupsKey = $derived(prefs.satGroups.join(',') + prefs.layers.satellites);
@@ -621,6 +651,8 @@
 												? 'Constellation'
 												: selected.kind === 'radiant'
 													? 'Meteor shower radiant'
+													: selected.kind === 'landmark'
+														? `Landmark (${(selected.extra as any)?.kind ?? ''})`
 													: selected.kind === 'sun'
 														? 'Our star'
 														: selected.kind === 'moon'
@@ -660,6 +692,14 @@
 									<dd>{selected.extra?.lit ? (sunAlt < -6 ? 'Sunlit, visible to the eye if bright enough' : 'Sunlit, but the sky is too bright') : "In Earth's shadow"}</dd>
 									<dt>Over</dt>
 									<dd>{(selected.extra?.lat as number)?.toFixed(1)}°, {(selected.extra?.lon as number)?.toFixed(1)}°</dd>
+								{/if}
+								{#if selected.kind === 'landmark'}
+									<dt>Distance</dt>
+									<dd>{(selected.extra as any)?.dist_km} km</dd>
+									<dt>Height</dt>
+									<dd>{(selected.extra as any)?.ele} m</dd>
+									<dt>On the skyline</dt>
+									<dd>{(selected.extra as any)?.on_skyline ? 'Yes, silhouetted' : 'Below the skyline behind it'}</dd>
 								{/if}
 								{#if selected.kind === 'radiant'}
 									<dt>Peak rate</dt>
@@ -709,6 +749,7 @@
 							</li>
 						{/each}
 					</ul>
+					{#if skylineInfo}<p class="muted note">{skylineInfo}</p>{/if}
 					<h3>Satellite groups</h3>
 					<div class="groups">
 						{#each Object.entries(app.config?.all_satellite_groups ?? { stations: 'Space stations', visual: 'Brightest 100+' }) as [g, label]}
@@ -993,6 +1034,10 @@
 		display: grid;
 		gap: 6px;
 		font-size: 0.92rem;
+	}
+	.note {
+		font-size: 0.82rem;
+		margin: 10px 0 0;
 	}
 	.pbody h3 {
 		margin: 18px 0 4px;

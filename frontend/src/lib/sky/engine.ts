@@ -20,7 +20,7 @@ export interface Observer {
 	bortle?: number | null;
 }
 
-export type Kind = 'star' | 'planet' | 'sun' | 'moon' | 'dso' | 'sat' | 'radiant' | 'constellation';
+export type Kind = 'star' | 'planet' | 'sun' | 'moon' | 'dso' | 'sat' | 'radiant' | 'constellation' | 'landmark';
 
 export interface Picked {
 	kind: Kind;
@@ -45,6 +45,24 @@ export interface SatState {
 	lat: number;
 	lon: number;
 	height: number;
+}
+
+export interface Landmark {
+	name: string;
+	kind: string;
+	az: number;
+	alt: number;
+	dist_km: number;
+	ele: number;
+	on_skyline: boolean;
+}
+
+export interface Skyline {
+	az_step: number;
+	alt: number[];
+	dist_m: number[];
+	max_alt: number;
+	landmarks: Landmark[];
 }
 
 export interface Radiant {
@@ -185,6 +203,7 @@ export class SkyRenderer {
 	sats: SatState[] = [];
 	satTrack: number[] | null = null;
 	radiants: Radiant[] = [];
+	skyline: Skyline | null = null;
 	selected: Picked | null = null;
 	hits: Hit[] = [];
 	w = 0;
@@ -449,7 +468,9 @@ export class SkyRenderer {
 		const t = this.projAltAz(-2, this.view.az).slice();
 		this.refractionOn = saved;
 		const [r, g, bl] = this.skyColour(-6, 0);
-		ctx.fillStyle = `rgba(${r | 0},${g | 0},${bl | 0},0.94)`;
+		// See-through: a translucent earthy tint so it is always clear what lies below the horizon
+		this.groundStyle = this.layers.seeThrough ? 'rgba(92,118,70,0.30)' : `rgba(${r | 0},${g | 0},${bl | 0},0.94)`;
+		ctx.fillStyle = this.groundStyle;
 		const d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
 		const W = this.w,
 			H = this.h;
@@ -474,6 +495,7 @@ export class SkyRenderer {
 			ctx.lineTo(b[0] - ux + nx * L, b[1] - uy + ny * L);
 			ctx.closePath();
 			ctx.fill();
+			this.drawTerrain();
 			return;
 		}
 		const sq = (p: number[]) => p[0] * p[0] + p[1] * p[1];
@@ -488,6 +510,96 @@ export class SkyRenderer {
 			ctx.arc(cx, cy, rad, 0, Math.PI * 2, true);
 		}
 		ctx.fill('evenodd');
+		this.drawTerrain();
+	}
+
+	private groundStyle = 'rgba(20,24,20,0.94)';
+
+	// The real skyline: a band from the astronomical horizon up to the terrain profile,
+	// filled in 5° chunks so parts behind the viewer can be skipped cleanly.
+	private drawTerrain() {
+		const sk = this.skyline;
+		if (!sk || !this.layers.terrain || sk.max_alt <= 0.05) return;
+		const ctx = this.ctx;
+		const saved = this.refractionOn;
+		this.refractionOn = false; // the profile already includes terrestrial refraction
+		const n = sk.alt.length;
+		const per = Math.max(1, Math.round(5 / sk.az_step));
+		const band = new Path2D();
+		const edge = new Path2D();
+		for (let c = 0; c < n; c += per) {
+			const top: number[][] = [];
+			let ok = true;
+			for (let i = c; i <= c + per; i++) {
+				const k = i % n;
+				const p = this.projAltAz(Math.max(sk.alt[k], 0), i * sk.az_step);
+				if (p[2] < -0.5) {
+					ok = false;
+					break;
+				}
+				top.push([p[0], p[1]]);
+			}
+			if (!ok) continue;
+			band.moveTo(top[0][0], top[0][1]);
+			edge.moveTo(top[0][0], top[0][1]);
+			for (let j = 1; j < top.length; j++) {
+				band.lineTo(top[j][0], top[j][1]);
+				edge.lineTo(top[j][0], top[j][1]);
+			}
+			for (let i = c + per; i >= c; i--) {
+				const p = this.projAltAz(-0.05, i * sk.az_step);
+				band.lineTo(p[0], p[1]);
+			}
+			band.closePath();
+		}
+		this.refractionOn = saved;
+		ctx.fillStyle = this.groundStyle;
+		ctx.fill(band, 'nonzero');
+		ctx.strokeStyle = this.sunAlt > -6 ? 'rgba(40,50,40,0.55)' : 'rgba(170,190,170,0.35)';
+		ctx.lineWidth = 1;
+		ctx.stroke(edge);
+	}
+
+	private drawLandmarks() {
+		const sk = this.skyline;
+		if (!sk || !this.layers.landmarks) return;
+		const ctx = this.ctx;
+		const saved = this.refractionOn;
+		this.refractionOn = false;
+		const day = this.sunAlt > -4;
+		const colour = day ? 'rgba(255,255,255,0.95)' : 'rgba(240,205,140,0.92)';
+		const maxShown = this.view.fov > 120 ? 12 : this.view.fov > 60 ? 25 : 60;
+		let shown = 0;
+		for (const lm of sk.landmarks) {
+			if (shown >= maxShown) break;
+			const p = this.projAltAz(lm.alt, lm.az);
+			if (!this.visible(p, 0)) continue;
+			const x = p[0],
+				y = p[1];
+			ctx.fillStyle = colour;
+			ctx.beginPath();
+			ctx.moveTo(x, y - 6);
+			ctx.lineTo(x - 4, y);
+			ctx.lineTo(x + 4, y);
+			ctx.closePath();
+			ctx.fill();
+			ctx.strokeStyle = colour;
+			ctx.beginPath();
+			ctx.moveTo(x, y - 6);
+			ctx.lineTo(x, y - 16);
+			ctx.stroke();
+			const before = this.labelGrid.size;
+			this.label(`${lm.name}, ${lm.dist_km} km`, x + 4, y - 18, colour, '600 11px "Archivo Variable", sans-serif');
+			if (this.labelGrid.size > before) shown++;
+			this.hits.push({
+				x,
+				y: y - 6,
+				r: 12,
+				pri: 2.5,
+				obj: { kind: 'landmark', id: `lm:${lm.name}:${lm.az}`, name: lm.name, alt: lm.alt, az: lm.az, extra: { ...lm } }
+			});
+		}
+		this.refractionOn = saved;
 	}
 
 	private drawGroundFlat() {
@@ -698,7 +810,7 @@ export class SkyRenderer {
 			if (this.view.fov > 140 && c.rank > 1) continue;
 			const v = radecToVec(c.ra, c.dec);
 			const e = this.eqjToENU(v[0], v[1], v[2]);
-			if (this.layers.horizon && e[2] < -0.02) continue;
+			if (this.cull && e[2] < -0.02) continue;
 			const p = this.projENU(e[0], e[1], e[2]);
 			if (!this.visible(p, 0)) continue;
 			ctx.fillText(c.name.toUpperCase() === c.name ? c.name : c.name, p[0], p[1]);
@@ -744,7 +856,7 @@ export class SkyRenderer {
 			const e = m[0] * x + m[1] * y + m[2] * z;
 			const no = m[3] * x + m[4] * y + m[5] * z;
 			const up = m[6] * x + m[7] * y + m[8] * z;
-			if (this.layers.horizon && up < -0.01) continue;
+			if (this.cull && up < -0.01) continue;
 			const p = this.projENU(e, no, up);
 			if (!this.visible(p, 4)) continue;
 			const d = lim - mag;
@@ -824,7 +936,7 @@ export class SkyRenderer {
 			if (!isM && (mag > lim + 1.5 || (!d.name && mag > 7.5))) continue;
 			const v = radecToVec(d.ra, d.dec);
 			const e = this.eqjToENU(v[0], v[1], v[2]);
-			if (this.layers.horizon && e[2] < -0.01) continue;
+			if (this.cull && e[2] < -0.01) continue;
 			const p = this.projENU(e[0], e[1], e[2]);
 			if (!this.visible(p)) continue;
 			const sizePx = Math.max(4, ((dimMax(d.dim) / 60) * D2R * this.scale) / 2);
@@ -877,7 +989,7 @@ export class SkyRenderer {
 	private drawBodies() {
 		const ctx = this.ctx;
 		for (const b of this.bodies) {
-			if (this.layers.horizon && b.alt < -1) continue;
+			if (this.cull && b.alt < -1) continue;
 			const p = this.projENU(b.enu[0], b.enu[1], b.enu[2]);
 			if (!this.visible(p, 60)) continue;
 			const angR = Math.atan(RADII_KM[b.name] / (b.dist * AU));
@@ -985,7 +1097,7 @@ export class SkyRenderer {
 		const special: { s: SatState; p: number[] }[] = [];
 		const dense = this.sats.length > 1500;
 		for (const s of this.sats) {
-			if (s.alt < -1) continue;
+			if (s.alt < -1 && this.cull) continue;
 			const p = this.projAltAz(s.alt, s.az);
 			if (!this.visible(p)) continue;
 			const station = s.group === 'stations' || s.norad === 25544 || s.norad === 48274;
@@ -1086,7 +1198,7 @@ export class SkyRenderer {
 		for (const r of this.radiants) {
 			const v = radecToVec(r.ra, r.dec);
 			const e = this.eqjToENU(v[0], v[1], v[2]);
-			if (this.layers.horizon && e[2] < 0) continue;
+			if (this.cull && e[2] < 0) continue;
 			const p = this.projENU(e[0], e[1], e[2]);
 			if (!this.visible(p)) continue;
 			ctx.strokeStyle = 'rgba(255,140,170,0.85)';
@@ -1111,6 +1223,27 @@ export class SkyRenderer {
 
 	private drawHorizonLabels() {
 		const ctx = this.ctx;
+		if (this.layers.bearings) {
+			const saved = this.refractionOn;
+			this.refractionOn = false;
+			ctx.strokeStyle = 'rgba(230,236,250,0.55)';
+			ctx.lineWidth = 1;
+			ctx.beginPath();
+			ctx.font = '500 10px "Archivo Variable", sans-serif';
+			ctx.fillStyle = 'rgba(230,236,250,0.7)';
+			ctx.textAlign = 'center';
+			for (let az = 0; az < 360; az += 10) {
+				const a = this.projAltAz(0, az).slice();
+				const b = this.projAltAz(az % 30 === 0 ? -1.4 : -0.7, az);
+				if (a[2] < -0.3 || !this.visible(a, 0)) continue;
+				ctx.moveTo(a[0], a[1]);
+				ctx.lineTo(b[0], b[1]);
+				if (az % 30 === 0 && az % 45 !== 0) ctx.fillText(`${az}°`, b[0], b[1] + 11);
+			}
+			ctx.stroke();
+			ctx.textAlign = 'left';
+			this.refractionOn = saved;
+		}
 		const pts = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 		ctx.textAlign = 'center';
 		for (let i = 0; i < 8; i++) {
@@ -1135,7 +1268,9 @@ export class SkyRenderer {
 		const s = this.selected;
 		if (!s) return;
 		let p: number[] | null = null;
-		if (s.kind === 'sat') {
+		if (s.kind === 'landmark') {
+			p = this.projAltAz(s.alt, s.az);
+		} else if (s.kind === 'sat') {
 			const sat = this.sats.find((x) => String(x.norad) === s.id);
 			if (sat) p = this.projAltAz(sat.alt, sat.az);
 		} else if (s.kind === 'sun' || s.kind === 'moon' || s.kind === 'planet') {
@@ -1164,6 +1299,11 @@ export class SkyRenderer {
 	/** Duration of the last frame in ms (exposed for diagnostics). */
 	lastMs = 0;
 
+	/** True when objects below the horizon are hidden (ground drawn opaque). */
+	private get cull() {
+		return this.layers.horizon && !this.layers.seeThrough;
+	}
+
 	render() {
 		if (!this.w || !this.h) return;
 		const t0 = performance.now();
@@ -1191,6 +1331,8 @@ export class SkyRenderer {
 		if (this.layers.planets) this.drawBodies();
 		if (this.layers.satellites) this.drawSatellites();
 		if (this.layers.horizon && this.layers.atmosphere) this.drawGround();
+		else if (this.layers.horizon) this.drawTerrain();
+		if (this.layers.horizon) this.drawLandmarks();
 		this.drawSelection();
 		if (this.layers.horizon) this.drawHorizonLabels();
 		if (this.nightVision > 0) this.toRed(this.nightVision);
@@ -1230,6 +1372,7 @@ export class SkyRenderer {
 
 	// Position of a picked object right now (for follow mode / centring)
 	locate(p: Picked): { alt: number; az: number } | null {
+		if (p.kind === 'landmark') return { alt: p.alt, az: p.az };
 		if (p.kind === 'sat') {
 			const s = this.sats.find((x) => String(x.norad) === p.id);
 			return s ? { alt: s.alt, az: s.az } : null;
