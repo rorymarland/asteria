@@ -197,7 +197,6 @@
 	<div
 		class="ribbon"
 		bind:this={el}
-		style:background={gradient}
 		role="slider"
 		tabindex="0"
 		aria-label="Time of night"
@@ -211,6 +210,7 @@
 		onpointercancel={up}
 		onkeydown={key}
 	>
+		<div class="grad" style:background={gradient}></div>
 		{#each moonBars as b}
 			<div class="moon" style:left="{b.a * 100}%" style:width="{(b.b - b.a) * 100}%" title="Moon above the horizon"></div>
 		{/each}
@@ -265,6 +265,18 @@
 		border-color: var(--star);
 		color: #1b2340;
 	}
+	:global([data-theme='red']) .live.on,
+	:global([data-theme='red']) .seg button.on {
+		background: var(--accent-soft);
+		border-color: var(--ink-2);
+		color: var(--ink);
+	}
+	:global([data-theme='red']) .cursor {
+		box-shadow: none;
+	}
+	:global([data-theme='red']) .flag {
+		color: #000;
+	}
 	.seg {
 		display: flex;
 		border: 1px solid var(--rule);
@@ -308,6 +320,19 @@
 		cursor: ew-resize;
 		touch-action: none;
 		overflow: visible;
+	}
+	.grad {
+		position: absolute;
+		inset: 0;
+		border-radius: 10px;
+	}
+	:global([data-theme='red']) .grad,
+	:global([data-theme='red']) .moon,
+	:global([data-theme='red']) .tick span {
+		filter: url(#nightvision);
+	}
+	:global([data-theme='red']) .legend .m {
+		background: var(--muted);
 	}
 	.moon {
 		position: absolute;

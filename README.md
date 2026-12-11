@@ -18,7 +18,7 @@ Everything is computed or fetched by the server on your NAS, so the browser only
 | **Objects** | A page for every planet, Messier/NGC object, named star and constellation: live position, rise/transit/set, 24-hour altitude chart, physical data and a Wikipedia summary. |
 | **Settings** | Saved observing places (with Bortle class), theme, and the live status of every data source. |
 
-Light theme by default, with a dark theme and a red night-vision mode for use outside.
+Light theme by default, with a dark theme and a red night-vision mode for use outside. Night vision (press N, or the eye button on the sky) turns every pixel red-only: the sky is converted in the renderer, pages pass through a luminance-to-red colour matrix, and brightness is adjustable from 25% to 100%.
 
 ## Data sources
 

@@ -156,6 +156,8 @@ export class SkyRenderer {
 	layers!: Layers;
 	refractionOn = true;
 	magBoost = 0;
+	/** Night-vision brightness (0 = off). Output becomes red-only, scaled by this factor. */
+	nightVision = 0;
 	theme: 'light' | 'dark' | 'red' = 'light';
 	time = new Date();
 	sats: SatState[] = [];
@@ -1032,6 +1034,22 @@ export class SkyRenderer {
 		if (this.layers.satellites) this.drawSatellites();
 		this.drawSelection();
 		if (this.layers.horizon) this.drawHorizonLabels();
+		if (this.nightVision > 0) this.toRed(this.nightVision);
+	}
+
+	// Map the frame to red only: 'color' keeps luminance with a red hue, then 'multiply' strips
+	// green and blue and applies the brightness. Both blend modes are supported by Safari's canvas.
+	private toRed(k: number) {
+		const ctx = this.ctx;
+		ctx.save();
+		ctx.setTransform(1, 0, 0, 1, 0, 0);
+		ctx.globalCompositeOperation = 'color';
+		ctx.fillStyle = '#ff0000';
+		ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+		ctx.globalCompositeOperation = 'multiply';
+		ctx.fillStyle = `rgb(${Math.round(255 * k)},0,0)`;
+		ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+		ctx.restore();
 	}
 
 	pick(x: number, y: number): Picked | null {

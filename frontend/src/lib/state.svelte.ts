@@ -37,6 +37,8 @@ export interface Prefs {
 	satGroups: string[];
 	magBoost: number;
 	refraction: boolean;
+	nightBrightness: number;
+	lastDayTheme: 'light' | 'dark';
 }
 
 const DEFAULT: Prefs = {
@@ -60,7 +62,9 @@ const DEFAULT: Prefs = {
 	},
 	satGroups: ['stations', 'visual'],
 	magBoost: 0,
-	refraction: true
+	refraction: true,
+	nightBrightness: 0.7,
+	lastDayTheme: 'light'
 };
 
 function load(): Prefs {
@@ -80,9 +84,24 @@ export function savePrefs() {
 	} catch {
 		/* storage unavailable: preferences live for this visit only */
 	}
-	document.documentElement.dataset.theme = prefs.theme;
+	applyTheme();
+}
+
+export function applyTheme() {
+	const root = document.documentElement;
+	root.dataset.theme = prefs.theme;
+	root.style.setProperty('--nvk', String(prefs.nightBrightness));
 	const meta = document.querySelector('meta[name="theme-color"]');
-	meta?.setAttribute('content', prefs.theme === 'light' ? '#EEF1F6' : '#070B18');
+	meta?.setAttribute('content', prefs.theme === 'light' ? '#EEF1F6' : prefs.theme === 'red' ? '#000000' : '#070B18');
+}
+
+export function toggleNightVision() {
+	if (prefs.theme === 'red') prefs.theme = prefs.lastDayTheme || 'light';
+	else {
+		prefs.lastDayTheme = prefs.theme;
+		prefs.theme = 'red';
+	}
+	savePrefs();
 }
 
 export interface AppConfig {

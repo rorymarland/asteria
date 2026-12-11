@@ -3,7 +3,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { api } from '$lib/api';
-	import { app, prefs, savePrefs, currentPlace, type Theme } from '$lib/state.svelte';
+	import { app, prefs, savePrefs, currentPlace, toggleNightVision, type Theme } from '$lib/state.svelte';
 
 	let { children } = $props();
 
@@ -31,8 +31,23 @@
 	});
 
 	function setTheme(t: Theme) {
+		if (t === 'red') {
+			if (prefs.theme !== 'red') toggleNightVision();
+			return;
+		}
 		prefs.theme = t;
 		savePrefs();
+	}
+
+	// Luminance -> red only, scaled by the night-vision brightness setting
+	const nvMatrix = $derived.by(() => {
+		const k = prefs.nightBrightness;
+		return `${0.2126 * k} ${0.7152 * k} ${0.0722 * k} 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0`;
+	});
+
+	function keys(e: KeyboardEvent) {
+		if ((e.target as HTMLElement).closest('input, select, textarea')) return;
+		if (e.key === 'n' || e.key === 'N') toggleNightVision();
 	}
 
 	function choose(id: string) {
@@ -44,6 +59,14 @@
 	const isSky = $derived(page.url.pathname === '/');
 	const place = $derived(app.places.length ? currentPlace() : null);
 </script>
+
+<svelte:window onkeydown={keys} />
+
+<svg class="defs" aria-hidden="true" width="0" height="0">
+	<filter id="nightvision" color-interpolation-filters="sRGB">
+		<feColorMatrix type="matrix" values={nvMatrix} />
+	</filter>
+</svg>
 
 <header class="bar" class:over={isSky}>
 	<a class="brand" href="/" aria-label="Asteria home">
@@ -86,7 +109,7 @@
 			<button class:on={prefs.theme === 'dark'} onclick={() => setTheme('dark')} title="Dark" aria-label="Dark theme">
 				<svg viewBox="0 0 24 24" width="15" height="15"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="currentColor" /></svg>
 			</button>
-			<button class:on={prefs.theme === 'red'} onclick={() => setTheme('red')} title="Night vision (red)" aria-label="Night vision red theme">
+			<button class:on={prefs.theme === 'red'} onclick={() => setTheme('red')} title="Night vision, red light only (N)" aria-label="Night vision red mode">
 				<svg viewBox="0 0 24 24" width="15" height="15"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" /><circle cx="12" cy="12" r="3.5" fill="#e0412f" /></svg>
 			</button>
 		</div>
@@ -106,6 +129,11 @@
 {@render children()}
 
 <style>
+	.defs {
+		position: absolute;
+		width: 0;
+		height: 0;
+	}
 	.bar {
 		position: fixed;
 		top: 0;
@@ -249,6 +277,14 @@
 	.theme button.on {
 		background: var(--ink);
 		color: var(--paper);
+	}
+	:global([data-theme='red']) .theme button.on {
+		background: var(--accent-soft);
+		color: var(--ink);
+	}
+	:global([data-theme='red']) nav a[aria-current='page'],
+	:global([data-theme='red']) .tabs a[aria-current='page'] {
+		box-shadow: inset 0 -2px 0 var(--ink-2);
 	}
 	.gear {
 		color: var(--ink-2);

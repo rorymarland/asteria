@@ -4,7 +4,7 @@
 	import * as A from 'astronomy-engine';
 	import { SkyRenderer, type Picked, type SatState, type Radiant } from '$lib/sky/engine';
 	import { loadCatalog, starLabel, DSO_TYPES, type Catalog } from '$lib/sky/catalog';
-	import { prefs, savePrefs, clock, simNow, currentPlace, app, setSim } from '$lib/state.svelte';
+	import { prefs, savePrefs, clock, simNow, currentPlace, app, setSim, toggleNightVision } from '$lib/state.svelte';
 	import { api } from '$lib/api';
 	import { hm, dayLong, compass, raStr, decStr, km } from '$lib/format';
 	import Timeline from '$lib/components/Timeline.svelte';
@@ -62,6 +62,7 @@
 		sky.layers = prefs.layers;
 		sky.refractionOn = prefs.refraction;
 		sky.magBoost = prefs.magBoost;
+		sky.nightVision = prefs.theme === 'red' ? prefs.nightBrightness : 0;
 		dirty = true;
 	}
 
@@ -462,6 +463,8 @@
 		JSON.stringify(prefs.layers);
 		prefs.refraction;
 		prefs.magBoost;
+		prefs.theme;
+		prefs.nightBrightness;
 		prefs.placeId;
 		app.places.length;
 		sync();
@@ -564,6 +567,9 @@
 		<button onclick={() => zoom(0.7)} aria-label="Zoom in">+</button>
 		<span>{Math.round(fovDeg)}</span>
 		<button onclick={() => zoom(1.4)} aria-label="Zoom out">−</button>
+		<button class="nv" class:on={prefs.theme === 'red'} onclick={toggleNightVision} title="Night vision: red light only (N)" aria-label="Toggle night vision red mode" aria-pressed={prefs.theme === 'red'}>
+			<svg viewBox="0 0 24 24" width="16" height="16"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.8" /><circle cx="12" cy="12" r="3" fill="#e0412f" /></svg>
+		</button>
 		<button class="g" class:on={gyro} onclick={toggleGyro} title="Point your phone at the sky" aria-label="Use device orientation">
 			<svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 2l3 7-3-1.5L9 9z" fill="currentColor" /><circle cx="12" cy="14" r="7" fill="none" stroke="currentColor" stroke-width="1.8" /></svg>
 		</button>
@@ -694,6 +700,12 @@
 						<span>{prefs.magBoost > 0 ? '+' : ''}{prefs.magBoost} mag</span>
 					</label>
 					<label><input type="checkbox" bind:checked={prefs.refraction} onchange={savePrefs} /> Atmospheric refraction</label>
+					<h3>Night vision</h3>
+					<label><input type="checkbox" checked={prefs.theme === 'red'} onchange={toggleNightVision} /> Red light only (press N)</label>
+					<label class="range">
+						<input type="range" min="0.25" max="1" step="0.05" bind:value={prefs.nightBrightness} oninput={savePrefs} aria-label="Night vision brightness" />
+						<span>{Math.round(prefs.nightBrightness * 100)}%</span>
+					</label>
 				{/if}
 			</div>
 		{/if}
@@ -759,6 +771,25 @@
 		background: var(--star);
 		color: #1b2340;
 		border-color: var(--star);
+	}
+	:global([data-theme='red']) .readout {
+		color: var(--ink);
+		text-shadow: none;
+	}
+	:global([data-theme='red']) .meta .chip {
+		background: var(--surface);
+		border-color: var(--rule);
+		color: var(--ink-2);
+	}
+	:global([data-theme='red']) .meta .chip.star,
+	:global([data-theme='red']) .fov button.on,
+	:global([data-theme='red']) .ptabs button[aria-selected='true'] {
+		background: var(--accent-soft);
+		border-color: var(--ink-2);
+		color: var(--ink);
+	}
+	:global([data-theme='red']) .warn {
+		color: var(--ink-2);
 	}
 	.warn {
 		margin: 10px 0 0;
@@ -984,6 +1015,13 @@
 			bottom: 64px;
 		}
 		.fov {
+			left: auto;
+			right: 8px;
+			top: 70px;
+			bottom: auto;
+			padding: 4px;
+		}
+		.fov > :not(.nv) {
 			display: none;
 		}
 		.meta .chip:nth-child(n + 3),

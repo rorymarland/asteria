@@ -28,7 +28,7 @@
 }
 
 :root[data-theme='dark'],
-:root[data-theme='red'] {
+:root[data-theme='red'] main.page {
 	--paper: #070b18;
 	--surface: #0f1629;
 	--surface-2: #141d35;
@@ -258,15 +258,45 @@ table.data tr.dim td {
 	font-size: 0.85rem;
 }
 
-/* Red night-vision mode: everything passes through a red filter */
-:root[data-theme='red'] body::after {
-	content: '';
-	position: fixed;
-	inset: 0;
-	background: #ff1a00;
-	mix-blend-mode: multiply;
-	pointer-events: none;
-	z-index: 9999;
+/* Red night-vision mode.
+   Chrome (header, tabs, sky panels) uses a true red-only palette whose brightness follows --nvk.
+   Content pages keep the dark palette and pass through an SVG colour matrix that maps luminance
+   to red only, so charts, photos and coloured labels stay readable without any green or blue light.
+   The sky canvas converts itself to red in the renderer. */
+:root[data-theme='red'] {
+	--nvk: 0.7;
+	--paper: #000;
+	--surface: hsl(0 100% calc(var(--nvk) * 6%));
+	--surface-2: hsl(0 100% calc(var(--nvk) * 8%));
+	--ink: hsl(0 100% calc(var(--nvk) * 50%));
+	--ink-2: hsl(0 100% calc(var(--nvk) * 40%));
+	--muted: hsl(0 100% calc(var(--nvk) * 34%));
+	--rule: hsl(0 100% calc(var(--nvk) * 14%));
+	--accent: hsl(0 100% calc(var(--nvk) * 45%));
+	--accent-soft: hsl(0 100% calc(var(--nvk) * 11%));
+	--star: hsl(0 100% calc(var(--nvk) * 50%));
+	--star-soft: hsl(0 100% calc(var(--nvk) * 13%));
+	--good: hsl(0 100% calc(var(--nvk) * 42%));
+	--warn: hsl(0 100% calc(var(--nvk) * 50%));
+	--bad: hsl(0 100% calc(var(--nvk) * 50%));
+	--glass: hsl(0 100% calc(var(--nvk) * 3%) / 0.92);
+	--glass-ink: hsl(0 100% calc(var(--nvk) * 50%));
+	--shadow: none;
+	color-scheme: dark;
+}
+:root[data-theme='red'],
+:root[data-theme='red'] body {
+	background: #000;
+}
+:root[data-theme='red'] main.page {
+	color: var(--ink);
+	filter: url(#nightvision);
+}
+/* Selected and primary states: dim red fill with brighter red text, never black-on-red */
+:root[data-theme='red'] :is(.btn.primary, .chip.on, .chip.star) {
+	background: var(--accent-soft);
+	border-color: var(--ink-2);
+	color: var(--ink);
 }
 
 @media (max-width: 720px) {

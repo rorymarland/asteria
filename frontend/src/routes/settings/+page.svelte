@@ -147,6 +147,11 @@
 					<option value="red">Night vision (red)</option>
 				</select>
 			</label>
+			<label>
+				Night vision brightness
+				<input type="range" min="0.25" max="1" step="0.05" bind:value={prefs.nightBrightness} oninput={savePrefs} />
+				{Math.round(prefs.nightBrightness * 100)}%. Press N anywhere to switch red mode on or off.
+			</label>
 			<label><input type="checkbox" bind:checked={prefs.refraction} onchange={savePrefs} /> Apply atmospheric refraction near the horizon</label>
 			<label>
 				Extra star depth

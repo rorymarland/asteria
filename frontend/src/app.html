@@ -10,8 +10,10 @@
 		<title>Asteria</title>
 		<script>
 			try {
-				const t = JSON.parse(localStorage.getItem('asteria:prefs') || '{}').theme;
-				if (t) document.documentElement.dataset.theme = t;
+				const p = JSON.parse(localStorage.getItem('asteria:prefs') || '{}');
+				if (p.theme) document.documentElement.dataset.theme = p.theme;
+				if (p.nightBrightness) document.documentElement.style.setProperty('--nvk', p.nightBrightness);
+				if (p.theme === 'red') document.documentElement.style.background = '#000';
 			} catch (e) {}
 		</script>
 		%sveltekit.head%
