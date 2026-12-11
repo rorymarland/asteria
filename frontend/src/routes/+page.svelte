@@ -17,7 +17,7 @@
 	let selected: Picked | null = $state(null);
 	let follow = $state(false);
 	let panel: 'object' | 'layers' | 'find' = $state('layers');
-	let panelOpen = $state(true);
+	let panelOpen = $state(typeof window === 'undefined' || window.innerWidth > 900);
 	let query = $state('');
 	let satMeta: { name: string; norad: number; group: string }[] = [];
 	let sats: SatState[] = $state([]);
@@ -986,7 +986,8 @@
 		.fov {
 			display: none;
 		}
-		.meta .chip:nth-child(n + 3) {
+		.meta .chip:nth-child(n + 3),
+		.warn {
 			display: none;
 		}
 	}
