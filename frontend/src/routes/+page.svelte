@@ -3,7 +3,7 @@
 	import { page } from '$app/state';
 	import * as A from 'astronomy-engine';
 	import { SkyRenderer, type Picked, type SatState, type Radiant } from '$lib/sky/engine';
-	import { loadCatalog, starLabel, DSO_TYPES, type Catalog } from '$lib/sky/catalog';
+	import { loadCatalog, loadFullCatalog, offCatalog, starLabel, DSO_TYPES, type Catalog } from '$lib/sky/catalog';
 	import { prefs, savePrefs, clock, simNow, currentPlace, app, setSim, toggleNightVision } from '$lib/state.svelte';
 	import { api } from '$lib/api';
 	import { hm, dayLong, compass, raStr, decStr, km } from '$lib/format';
@@ -12,7 +12,8 @@
 	let canvas: HTMLCanvasElement | undefined = $state();
 	let wrap: HTMLDivElement | undefined = $state();
 	let sky: SkyRenderer | null = null;
-	let cat: Catalog | null = $state(null);
+	let cat: Catalog | null = $state.raw(null);
+	let catVersion = $state(0);
 	let now = $state(Date.now());
 	let selected: Picked | null = $state(null);
 	let follow = $state(false);
@@ -266,6 +267,7 @@
 
 	const results: Entry[] = $derived.by(() => {
 		const q = query.trim().toLowerCase();
+		catVersion;
 		if (q.length < 2 || !cat || !sky) return [];
 		const out: Entry[] = [];
 		const s = sky;
@@ -361,6 +363,7 @@
 	let ro: ResizeObserver;
 	onMount(() => {
 		sky = new SkyRenderer(canvas!);
+		(window as any).__asteria = { sky };
 		sky.layers = prefs.layers;
 		sync();
 		ro = new ResizeObserver(() => {
@@ -370,12 +373,17 @@
 			dirty = true;
 		});
 		ro.observe(wrap!);
-		loadCatalog().then((c) => {
+		loadCatalog(onCatalog).then((c) => {
 			cat = c;
 			sky!.cat = c;
 			dirty = true;
 			const focus = page.url.searchParams.get('focus');
-			if (focus) focusId(focus);
+			if (focus) {
+				// deep-sky and faint-star targets need the full catalogue
+				const needsFull = /^(m\d|ngc|ic|hip)/i.test(focus);
+				if (needsFull) loadFullCatalog().then(() => focusId(focus));
+				else focusId(focus);
+			}
 		});
 		const sp = page.url.searchParams;
 		for (const k of ['az', 'alt', 'fov'] as const) {
@@ -424,6 +432,11 @@
 		};
 	});
 
+	function onCatalog() {
+		catVersion++;
+		dirty = true;
+	}
+
 	function focusId(id: string) {
 		if (!cat || !sky) return;
 		if (id.toLowerCase().startsWith('sat:')) {
@@ -453,6 +466,7 @@
 	}
 
 	onDestroy(() => {
+		offCatalog(onCatalog);
 		cancelAnimationFrame(raf);
 		ro?.disconnect();
 		worker?.terminate();
@@ -733,7 +747,7 @@
 	}
 	.readout {
 		position: absolute;
-		top: 84px;
+		top: calc(84px + env(safe-area-inset-top));
 		left: 24px;
 		color: #eef2ff;
 		text-shadow: 0 1px 12px rgba(0, 0, 0, 0.45);
@@ -835,7 +849,7 @@
 	}
 	.panel-float {
 		position: absolute;
-		top: 84px;
+		top: calc(84px + env(safe-area-inset-top));
 		right: 16px;
 		width: 330px;
 		max-height: calc(100% - 84px - 160px);
@@ -995,7 +1009,7 @@
 	}
 	@media (max-width: 900px) {
 		.readout {
-			top: 70px;
+			top: calc(70px + env(safe-area-inset-top));
 			left: 16px;
 		}
 		.panel-float {
@@ -1017,7 +1031,7 @@
 		.fov {
 			left: auto;
 			right: 8px;
-			top: 70px;
+			top: calc(70px + env(safe-area-inset-top));
 			bottom: auto;
 			padding: 4px;
 		}

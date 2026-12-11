@@ -154,7 +154,8 @@
 	.bar.over {
 		left: 12px;
 		right: 12px;
-		top: 12px;
+		top: calc(12px + env(safe-area-inset-top));
+		padding-top: 10px;
 		border: 1px solid var(--rule);
 		border-radius: var(--r-l);
 		box-shadow: var(--shadow);
@@ -312,7 +313,8 @@
 		.bar.over {
 			left: 8px;
 			right: 8px;
-			top: 8px;
+			top: calc(8px + env(safe-area-inset-top));
+			padding-top: 8px;
 		}
 		.tabs {
 			display: flex;

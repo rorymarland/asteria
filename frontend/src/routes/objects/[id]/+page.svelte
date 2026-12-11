@@ -3,7 +3,7 @@
 	import * as A from 'astronomy-engine';
 	import { api, proxied } from '$lib/api';
 	import { app, prefs, currentPlace } from '$lib/state.svelte';
-	import { loadCatalog, starLabel, DSO_TYPES, type Catalog } from '$lib/sky/catalog';
+	import { loadFullCatalog, starLabel, DSO_TYPES, type Catalog } from '$lib/sky/catalog';
 	import { hm, dayHm, compass, raStr, decStr, km, relative } from '$lib/format';
 	import Chart, { type Band } from '$lib/components/Chart.svelte';
 	import MoonDisc from '$lib/components/MoonDisc.svelte';
@@ -44,7 +44,7 @@
 		facts: [string, string][];
 	}
 
-	let cat: Catalog | null = $state(null);
+	let cat: Catalog | null = $state.raw(null);
 	let wiki: any = $state(null);
 	let events: any[] = $state([]);
 	let now = $state(Date.now());
@@ -52,7 +52,7 @@
 	const id = $derived(decodeURIComponent(page.params.id ?? ''));
 
 	$effect(() => {
-		loadCatalog().then((c) => (cat = c));
+		loadFullCatalog().then((c) => (cat = c));
 		const t = setInterval(() => (now = Date.now()), 30_000);
 		return () => clearInterval(t);
 	});

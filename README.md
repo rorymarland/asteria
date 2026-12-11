@@ -61,6 +61,19 @@ Asteria listens on port 8790 by default (`ASTERIA_PORT`). Point Nginx Proxy Mana
 
 To update: `docker compose pull && docker compose up -d`.
 
+On iPhone, open it in Safari and use Share → Add to Home Screen. It then runs full screen, and the app shell and star catalogues are cached on the phone, so the sky opens in under half a second and still works with no signal (live data needs a connection).
+
+### Performance
+
+Measured on a phone profile with the CPU throttled 4× and a 10 Mbit, 80 ms link:
+
+| | |
+| --- | --- |
+| Sky frame | ~8 ms (about 17 ms with all 9,000 Starlink satellites on) |
+| First sky on a cold load | 1.35 s (63 KB of star data first; the other 36,000 stars stream in after) |
+| Reopening | under 0.5 s from the service-worker cache |
+| Total download | 690 KB Brotli-compressed (2.3 MB raw) |
+
 The image is built by GitHub Actions on every push to `main` and published to `ghcr.io/rorymarland/asteria` for amd64 and arm64.
 
 ### Configuration

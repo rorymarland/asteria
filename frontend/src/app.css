@@ -119,7 +119,7 @@ button {
 .page {
 	max-width: 1180px;
 	margin: 0 auto;
-	padding: 88px 24px 80px;
+	padding: calc(88px + env(safe-area-inset-top)) 24px 80px;
 }
 
 .page-head {
@@ -301,7 +301,7 @@ table.data tr.dim td {
 
 @media (max-width: 720px) {
 	.page {
-		padding: 76px 16px 96px;
+		padding: calc(76px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom));
 	}
 }
 

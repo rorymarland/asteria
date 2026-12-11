@@ -61,7 +61,8 @@ interface Hit {
 	y: number;
 	r: number;
 	pri: number;
-	obj: Picked;
+	obj?: Picked;
+	sat?: SatState;
 }
 
 const R2D = 180 / Math.PI;
@@ -131,6 +132,27 @@ function bvColour(bv: number): [number, number, number] {
 	return stops[stops.length - 1][1];
 }
 
+// Colour buckets for batched faint stars: 12 B–V bins x 8 alpha levels, styles cached
+const BV_BINS = 12;
+const A_BINS = 8;
+const bucketStyles = new Map<number, string>();
+function colourBucket(bv: number, a: number): number {
+	const b = Math.max(0, Math.min(BV_BINS - 1, Math.floor(((bv + 0.4) / 2.4) * BV_BINS)));
+	const al = Math.max(0, Math.min(A_BINS - 1, Math.round(a * (A_BINS - 1))));
+	return b * A_BINS + al;
+}
+function bucketStyle(key: number): string {
+	let st = bucketStyles.get(key);
+	if (!st) {
+		const b = Math.floor(key / A_BINS);
+		const al = key % A_BINS;
+		const [r, g, bl] = bvColour((b + 0.5) / BV_BINS * 2.4 - 0.4);
+		st = `rgba(${r | 0},${g | 0},${bl | 0},${(Math.max(1, al) / (A_BINS - 1)).toFixed(3)})`;
+		bucketStyles.set(key, st);
+	}
+	return st;
+}
+
 // Sæmundsson refraction (degrees) for a true altitude in degrees
 function refraction(alt: number): number {
 	if (alt < -1.5) return 0;
@@ -176,7 +198,9 @@ export class SkyRenderer {
 	private u = [0, 0, 0];
 	private f = [0, 0, 0];
 	private skyCanvas: HTMLCanvasElement;
+	private skyImg: ImageData | null = null;
 	private labelGrid = new Set<number>();
+	private curFont = '';
 	sunAlt = -30;
 	sunAz = 0;
 	private sunENU: [number, number, number] = [0, 0, -1];
@@ -370,15 +394,19 @@ export class SkyRenderer {
 			if (this.layers.horizon) this.drawGroundFlat();
 			return;
 		}
-		const cw = 160,
-			ch = Math.max(8, Math.round((160 * this.h) / this.w));
+		// The sky gradient is smooth, so a fixed budget of ~4,000 samples upscaled with bilinear
+		// filtering looks identical to full resolution at a fraction of the cost.
+		const aspect = this.w / this.h;
+		const cw = Math.max(16, Math.round(Math.sqrt(4000 * aspect)));
+		const ch = Math.max(16, Math.round(4000 / cw));
 		const sc = this.skyCanvas;
 		if (sc.width !== cw || sc.height !== ch) {
 			sc.width = cw;
 			sc.height = ch;
+			this.skyImg = null;
 		}
 		const sctx = sc.getContext('2d')!;
-		const img = sctx.createImageData(cw, ch);
+		const img = (this.skyImg ??= sctx.createImageData(cw, ch));
 		const [se, sn, su] = this.sunENU;
 		for (let j = 0; j < ch; j++) {
 			for (let i = 0; i < cw; i++) {
@@ -395,7 +423,7 @@ export class SkyRenderer {
 				const up = dx * this.r[2] + dy * this.u[2] + dz * this.f[2];
 				const alt = Math.asin(clamp(up, -1, 1)) * R2D;
 				const cosSun = e * se + n * sn + up * su;
-				const c = this.skyColour(this.layers.horizon ? alt : Math.abs(alt), cosSun);
+				const c = this.skyColour(Math.abs(alt), cosSun);
 				const o = (j * cw + i) * 4;
 				img.data[o] = c[0];
 				img.data[o + 1] = c[1];
@@ -405,8 +433,61 @@ export class SkyRenderer {
 		}
 		sctx.putImageData(img, 0, 0);
 		this.ctx.imageSmoothingEnabled = true;
-		this.ctx.imageSmoothingQuality = 'high';
+		this.ctx.imageSmoothingQuality = 'low';
 		this.ctx.drawImage(sc, 0, 0, this.w, this.h);
+	}
+
+	// The horizon projects to an exact circle (or a straight line) in a stereographic view, so the
+	// ground is drawn as a vector shape with a crisp edge rather than from the low-res sky texture.
+	private drawGround() {
+		const ctx = this.ctx;
+		const saved = this.refractionOn;
+		this.refractionOn = false;
+		const a = this.projAltAz(0, this.view.az - 60).slice();
+		const b = this.projAltAz(0, this.view.az).slice();
+		const c = this.projAltAz(0, this.view.az + 60).slice();
+		const t = this.projAltAz(-2, this.view.az).slice();
+		this.refractionOn = saved;
+		const [r, g, bl] = this.skyColour(-6, 0);
+		ctx.fillStyle = `rgba(${r | 0},${g | 0},${bl | 0},0.94)`;
+		const d = 2 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+		const W = this.w,
+			H = this.h;
+		ctx.beginPath();
+		if (Math.abs(d) < 1e-6) {
+			// straight horizon: fill the half-plane on the ground side
+			const dx = c[0] - a[0],
+				dy = c[1] - a[1];
+			const len = Math.hypot(dx, dy) || 1;
+			let nx = -dy / len,
+				ny = dx / len;
+			if ((t[0] - b[0]) * nx + (t[1] - b[1]) * ny < 0) {
+				nx = -nx;
+				ny = -ny;
+			}
+			const L = (W + H) * 4;
+			const ux = (dx / len) * L,
+				uy = (dy / len) * L;
+			ctx.moveTo(b[0] - ux, b[1] - uy);
+			ctx.lineTo(b[0] + ux, b[1] + uy);
+			ctx.lineTo(b[0] + ux + nx * L, b[1] + uy + ny * L);
+			ctx.lineTo(b[0] - ux + nx * L, b[1] - uy + ny * L);
+			ctx.closePath();
+			ctx.fill();
+			return;
+		}
+		const sq = (p: number[]) => p[0] * p[0] + p[1] * p[1];
+		const cx = (sq(a) * (b[1] - c[1]) + sq(b) * (c[1] - a[1]) + sq(c) * (a[1] - b[1])) / d;
+		const cy = (sq(a) * (c[0] - b[0]) + sq(b) * (a[0] - c[0]) + sq(c) * (b[0] - a[0])) / d;
+		const rad = Math.hypot(a[0] - cx, a[1] - cy);
+		const groundInside = Math.hypot(t[0] - cx, t[1] - cy) < rad;
+		if (groundInside) ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+		else {
+			ctx.rect(-10, -10, W + 20, H + 20);
+			ctx.moveTo(cx + rad, cy);
+			ctx.arc(cx, cy, rad, 0, Math.PI * 2, true);
+		}
+		ctx.fill('evenodd');
 	}
 
 	private drawGroundFlat() {
@@ -531,31 +612,43 @@ export class SkyRenderer {
 		ctx.setLineDash([]);
 	}
 
+	private mwVec: Float32Array[][] | null = null;
+	private conVec: Float32Array[] | null = null;
+
+	private vecs(points: [number, number][]): Float32Array {
+		const out = new Float32Array(points.length * 3);
+		points.forEach(([ra, dec], i) => out.set(radecToVec(ra, dec), i * 3));
+		return out;
+	}
+
 	private drawMilkyWay(night: number) {
 		if (!this.cat || night <= 0.05) return;
 		const ctx = this.ctx;
-		this.cat.milkyWay.forEach((level, li) => {
+		this.mwVec ??= this.cat.milkyWay.map((level) => level.map((poly) => this.vecs(poly)));
+		const m = this.m;
+		const xs = new Float32Array(4096);
+		this.mwVec.forEach((level, li) => {
 			ctx.beginPath();
 			for (const poly of level) {
-				let first = true;
 				let ok = true;
-				const pts: number[][] = [];
-				for (const [ra, dec] of poly) {
-					const v = radecToVec(ra, dec);
-					const e = this.eqjToENU(v[0], v[1], v[2]);
-					const p = this.projENU(e[0], e[1], e[2]);
+				const n = poly.length / 3;
+				for (let i = 0; i < n; i++) {
+					const x = poly[i * 3],
+						y = poly[i * 3 + 1],
+						z = poly[i * 3 + 2];
+					const p = this.projENU(m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z);
 					if (p[2] < -0.55) {
 						ok = false;
 						break;
 					}
-					pts.push([p[0], p[1]]);
+					if (i < 2048) {
+						xs[i * 2] = p[0];
+						xs[i * 2 + 1] = p[1];
+					}
 				}
 				if (!ok) continue;
-				for (const p of pts) {
-					if (first) ctx.moveTo(p[0], p[1]);
-					else ctx.lineTo(p[0], p[1]);
-					first = false;
-				}
+				ctx.moveTo(xs[0], xs[1]);
+				for (let i = 1; i < Math.min(n, 2048); i++) ctx.lineTo(xs[i * 2], xs[i * 2 + 1]);
 				ctx.closePath();
 			}
 			ctx.fillStyle = `rgba(185,200,255,${(0.045 + li * 0.02) * night})`;
@@ -567,13 +660,27 @@ export class SkyRenderer {
 		if (!this.cat) return;
 		const ctx = this.ctx;
 		ctx.beginPath();
-		for (const c of this.cat.constellations) {
-			for (const seg of c.lines) {
-				const pts = seg.map(([ra, dec]) => {
-					const v = radecToVec(ra, dec);
-					return this.eqjToENU(v[0], v[1], v[2]);
-				});
-				this.polyline(pts, 0.35);
+		this.conVec ??= this.cat.constellations.flatMap((c) => c.lines.map((seg) => this.vecs(seg)));
+		const m = this.m;
+		const maxJump = Math.max(this.w, this.h) * 0.35;
+		for (const seg of this.conVec) {
+			let pen = false,
+				lx = 0,
+				ly = 0;
+			for (let i = 0; i < seg.length; i += 3) {
+				const x = seg[i],
+					y = seg[i + 1],
+					z = seg[i + 2];
+				const p = this.projENU(m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z);
+				if (p[2] < -0.5 || (pen && Math.abs(p[0] - lx) + Math.abs(p[1] - ly) > maxJump)) {
+					pen = false;
+					if (p[2] < -0.5) continue;
+				}
+				if (!pen) ctx.moveTo(p[0], p[1]);
+				else ctx.lineTo(p[0], p[1]);
+				lx = p[0];
+				ly = p[1];
+				pen = true;
 			}
 		}
 		ctx.strokeStyle = `rgba(140,175,255,${0.42 * alpha})`;
@@ -611,7 +718,10 @@ export class SkyRenderer {
 		if (!force && this.labelGrid.has(cell)) return;
 		this.labelGrid.add(cell);
 		const ctx = this.ctx;
-		ctx.font = font;
+		if (this.curFont !== font) {
+			ctx.font = font;
+			this.curFont = font;
+		}
 		ctx.fillStyle = colour;
 		ctx.fillText(text, x, y);
 	}
@@ -623,6 +733,7 @@ export class SkyRenderer {
 		const n = cat.starMag.length;
 		const sizeK = clamp(1.1 + Math.log10(60 / this.view.fov) * 0.5, 0.75, 1.9);
 		const bright: [number, number, number, number, number][] = [];
+		const buckets = new Map<number, number[]>();
 		for (let i = 0; i < n; i++) {
 			const mag = cat.starMag[i];
 			if (mag > lim) break; // sorted by magnitude
@@ -639,8 +750,8 @@ export class SkyRenderer {
 			const d = lim - mag;
 			const r = clamp((0.55 + d * 0.42) * sizeK, 0.5, 5.5);
 			const a = clamp(d / 1.4 + 0.15, 0.15, 1);
-			const [cr, cg, cb] = bvColour(cat.starBV[i]);
 			if (r > 1.6) {
+				const [cr, cg, cb] = bvColour(cat.starBV[i]);
 				bright.push([p[0], p[1], r, i, a]);
 				ctx.fillStyle = `rgba(${cr | 0},${cg | 0},${cb | 0},${a})`;
 				ctx.beginPath();
@@ -657,8 +768,11 @@ export class SkyRenderer {
 					ctx.fill();
 				}
 			} else {
-				ctx.fillStyle = `rgba(${cr | 0},${cg | 0},${cb | 0},${a})`;
-				ctx.fillRect(p[0] - r, p[1] - r, r * 2, r * 2);
+				// Faint stars are batched by colour and brightness bucket: one fill per bucket
+				const key = colourBucket(cat.starBV[i], a);
+				let list = buckets.get(key);
+				if (!list) buckets.set(key, (list = []));
+				list.push(p[0] - r, p[1] - r, r * 2);
 			}
 			if (mag < lim - 1.2 || this.view.fov < 40) {
 				this.hits.push({
@@ -679,6 +793,12 @@ export class SkyRenderer {
 					}
 				});
 			}
+		}
+		for (const [key, list] of buckets) {
+			ctx.fillStyle = bucketStyle(key);
+			ctx.beginPath();
+			for (let j = 0; j < list.length; j += 3) ctx.rect(list[j], list[j + 1], list[j + 2], list[j + 2]);
+			ctx.fill();
 		}
 		if (this.layers.starNames) {
 			const maxLabels = this.view.fov > 120 ? 14 : this.view.fov > 60 ? 30 : 70;
@@ -857,22 +977,56 @@ export class SkyRenderer {
 	private drawSatellites() {
 		const ctx = this.ctx;
 		const night = this.sunAlt < -4;
+		// Ordinary satellites are batched into three paths (visible, sunlit, shadowed);
+		// stations and the selection are drawn individually with labels.
+		const vis = new Path2D(),
+			lit = new Path2D(),
+			dark = new Path2D();
+		const special: { s: SatState; p: number[] }[] = [];
+		const dense = this.sats.length > 1500;
 		for (const s of this.sats) {
 			if (s.alt < -1) continue;
 			const p = this.projAltAz(s.alt, s.az);
 			if (!this.visible(p)) continue;
 			const station = s.group === 'stations' || s.norad === 25544 || s.norad === 48274;
 			const sel = this.selected?.kind === 'sat' && this.selected.id === String(s.norad);
-			const visibleNow = s.lit && night;
+			if (station || sel) {
+				special.push({ s, p: [p[0], p[1]] });
+				continue;
+			}
+			const r = 2;
+			if (s.lit && night) {
+				vis.moveTo(p[0] + r, p[1]);
+				vis.arc(p[0], p[1], r, 0, Math.PI * 2);
+			} else if (!dense) {
+				const path = s.lit ? lit : dark;
+				path.moveTo(p[0] + r, p[1]);
+				path.arc(p[0], p[1], r, 0, Math.PI * 2);
+			}
+			if (this.layers.satLabels && this.view.fov < 50 && s.lit && night) {
+				this.label(s.name.replace(/\s*\(.*\)$/, ''), p[0] + 6, p[1] - 5, 'rgba(220,228,255,0.85)', '600 11px "Archivo Variable", sans-serif');
+			}
+			this.hits.push({ x: p[0], y: p[1], r: 9, pri: 4, sat: s });
+		}
+		ctx.fillStyle = '#f3f6ff';
+		ctx.fill(vis);
+		ctx.lineWidth = 1;
+		ctx.strokeStyle = 'rgba(200,215,255,0.7)';
+		ctx.stroke(lit);
+		ctx.strokeStyle = 'rgba(150,160,190,0.45)';
+		ctx.stroke(dark);
+
+		for (const { s, p } of special) {
+			const sel = this.selected?.kind === 'sat' && this.selected.id === String(s.norad);
+			const station = s.group === 'stations' || s.norad === 25544 || s.norad === 48274;
 			const r = station ? 3.4 : 2;
 			ctx.beginPath();
 			ctx.arc(p[0], p[1], r, 0, Math.PI * 2);
-			if (visibleNow) {
+			if (s.lit && night) {
 				ctx.fillStyle = station ? '#ffd36b' : '#f3f6ff';
 				ctx.fill();
 			} else {
 				ctx.strokeStyle = s.lit ? 'rgba(200,215,255,0.7)' : 'rgba(150,160,190,0.45)';
-				ctx.lineWidth = 1;
 				ctx.stroke();
 			}
 			if (sel) {
@@ -881,25 +1035,13 @@ export class SkyRenderer {
 				ctx.beginPath();
 				ctx.arc(p[0], p[1], 9, 0, Math.PI * 2);
 				ctx.stroke();
+				ctx.lineWidth = 1;
 			}
-			if (this.layers.satLabels && (station || sel || (this.view.fov < 50 && visibleNow))) {
+			if (this.layers.satLabels) {
 				const name = s.norad === 25544 ? 'ISS' : s.name.replace(/\s*\(.*\)$/, '');
-				this.label(name, p[0] + 6, p[1] - 5, station ? '#ffd36b' : 'rgba(220,228,255,0.85)', '600 11px "Archivo Variable", sans-serif', sel || station);
+				this.label(name, p[0] + 6, p[1] - 5, station ? '#ffd36b' : 'rgba(220,228,255,0.85)', '600 11px "Archivo Variable", sans-serif', true);
 			}
-			this.hits.push({
-				x: p[0],
-				y: p[1],
-				r: 9,
-				pri: 4,
-				obj: {
-					kind: 'sat',
-					id: String(s.norad),
-					name: s.name,
-					alt: s.alt,
-					az: s.az,
-					extra: { range: s.range, lit: s.lit, lat: s.lat, lon: s.lon, height: s.height, group: s.group }
-				}
-			});
+			this.hits.push({ x: p[0], y: p[1], r: 9, pri: 4.5, sat: s });
 		}
 		// predicted path for the selected satellite
 		if (this.satTrack && this.selected?.kind === 'sat') {
@@ -926,6 +1068,17 @@ export class SkyRenderer {
 			ctx.stroke();
 			ctx.setLineDash([]);
 		}
+	}
+
+	private satPick(s: SatState): Picked {
+		return {
+			kind: 'sat',
+			id: String(s.norad),
+			name: s.name,
+			alt: s.alt,
+			az: s.az,
+			extra: { range: s.range, lit: s.lit, lat: s.lat, lon: s.lon, height: s.height, group: s.group }
+		};
 	}
 
 	private drawRadiants() {
@@ -1008,12 +1161,17 @@ export class SkyRenderer {
 
 	// ---------------------------------------------------------------- main draw
 
+	/** Duration of the last frame in ms (exposed for diagnostics). */
+	lastMs = 0;
+
 	render() {
 		if (!this.w || !this.h) return;
+		const t0 = performance.now();
 		const ctx = this.ctx;
 		ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 		this.hits = [];
 		this.labelGrid.clear();
+		this.curFont = '';
 		this.setup();
 		this.drawSky();
 
@@ -1032,9 +1190,11 @@ export class SkyRenderer {
 		if (this.layers.radiants) this.drawRadiants();
 		if (this.layers.planets) this.drawBodies();
 		if (this.layers.satellites) this.drawSatellites();
+		if (this.layers.horizon && this.layers.atmosphere) this.drawGround();
 		this.drawSelection();
 		if (this.layers.horizon) this.drawHorizonLabels();
 		if (this.nightVision > 0) this.toRed(this.nightVision);
+		this.lastMs = performance.now() - t0;
 	}
 
 	// Map the frame to red only: 'color' keeps luminance with a red hue, then 'multiply' strips
@@ -1064,7 +1224,8 @@ export class SkyRenderer {
 				best = h;
 			}
 		}
-		return best?.obj ?? null;
+		if (!best) return null;
+		return best.obj ?? (best.sat ? this.satPick(best.sat) : null);
 	}
 
 	// Position of a picked object right now (for follow mode / centring)

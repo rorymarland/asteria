@@ -58,7 +58,9 @@ def main():
             bv = 0.6
         stars.append([ra(lon), round(lat, 4), round(f["properties"]["mag"], 2), bv, f["id"]])
     stars.sort(key=lambda s: s[2])
-    dump("stars.json", stars)
+    # Naked-eye stars load first so the sky paints immediately; fainter ones stream in after
+    dump("stars-bright.json", [x for x in stars if x[2] <= 6.0])
+    dump("stars-deep.json", [x for x in stars if x[2] > 6.0])
 
     # Star names (only stars with a proper name or Bayer/Flamsteed designation)
     names = {}

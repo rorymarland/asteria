@@ -7,9 +7,11 @@ import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 
-from fastapi import FastAPI, HTTPException, Query, Response
+import mimetypes
+
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 
 from . import astro, events, feeds, fetch, locations, satellites
 from .config import settings
@@ -67,6 +69,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Asteria", version=__version__, lifespan=lifespan)
+# Compress API JSON; static files are pre-compressed at build time and served below
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 
 # ------------------------------------------------------------------ meta
@@ -314,7 +318,7 @@ async def img(key: str):
     if not res:
         raise HTTPException(404, "Image unavailable")
     data, ct = res
-    return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=300"})
+    return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=300", "Content-Encoding": "identity"})
 
 
 ALLOWED_REMOTE = ("https://apod.nasa.gov/", "https://epic.gsfc.nasa.gov/", "https://svs.gsfc.nasa.gov/",
@@ -331,23 +335,60 @@ async def proxy(url: str):
     if not res:
         raise HTTPException(404, "Image unavailable")
     data, ct = res
-    return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=86400"})
+    return Response(content=data, media_type=ct, headers={"Cache-Control": "public, max-age=86400", "Content-Encoding": "identity"})
 
 
 # ------------------------------------------------------------------ static SPA
 
-static_dir = settings.static_dir
-if static_dir.exists():
-    if (static_dir / "_app").exists():
-        app.mount("/_app", StaticFiles(directory=static_dir / "_app"), name="app-assets")
-    if (static_dir / "data").exists():
-        app.mount("/data", StaticFiles(directory=static_dir / "data"), name="catalogues")
+static_root = settings.static_dir.resolve()
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+mimetypes.add_type("text/javascript", ".js")
+
+
+def cache_policy(path: str) -> str:
+    if path.startswith("_app/immutable/"):
+        return "public, max-age=31536000, immutable"
+    if path.startswith("data/"):
+        return "public, max-age=86400, stale-while-revalidate=604800"
+    if path in ("", "index.html", "service-worker.js", "manifest.webmanifest") or path.endswith(".html"):
+        return "no-cache"
+    return "public, max-age=3600"
+
+
+def static_file(request: Request, path: str) -> Response | None:
+    f = (static_root / path).resolve() if path else static_root / "index.html"
+    if static_root not in f.parents and f != static_root / "index.html":
+        return None
+    if not f.is_file():
+        return None
+    media = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+    accept = request.headers.get("accept-encoding", "")
+    served, encoding = f, None
+    for enc, ext in (("br", ".br"), ("gzip", ".gz")):
+        alt = f.with_name(f.name + ext)
+        if enc in accept and alt.is_file():
+            served, encoding = alt, enc
+            break
+    st = served.stat()
+    etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+    headers = {"Cache-Control": cache_policy(path), "ETag": etag, "Vary": "Accept-Encoding"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    if encoding:
+        headers["Content-Encoding"] = encoding
+    return FileResponse(served, media_type=media, headers=headers)
+
+
+if static_root.exists():
 
     @app.get("/{path:path}", include_in_schema=False)
-    async def spa(path: str):
+    async def spa(request: Request, path: str):
         if path.startswith("api/"):
             return JSONResponse({"detail": "Not found"}, status_code=404)
-        f = (static_dir / path).resolve()
-        if path and f.is_file() and static_dir.resolve() in f.parents:
-            return FileResponse(f)
-        return FileResponse(static_dir / "index.html", headers={"Cache-Control": "no-cache"})
+        res = static_file(request, path)
+        if res is not None:
+            return res
+        if path.startswith(("_app/", "data/")) or "." in path.rsplit("/", 1)[-1]:
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+        # client-side route: serve the app shell
+        return static_file(request, "index.html") or JSONResponse({"detail": "Frontend not built"}, status_code=500)
