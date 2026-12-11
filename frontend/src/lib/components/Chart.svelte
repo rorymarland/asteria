@@ -63,16 +63,30 @@
 		return pad.t + (1 - (tf(v) - a) / (b - a || 1)) * (height - pad.t - pad.b);
 	};
 
+	// Typical spacing between points; a jump of more than 4x that is a data gap
+	function gapLimit(pts: [number, number | null][]): number {
+		if (pts.length < 3) return Infinity;
+		const d = pts.slice(1).map((p, i) => p[0] - pts[i][0]).sort((a, b) => a - b);
+		return d[Math.floor(d.length / 2)] * 4;
+	}
+
 	function path(pts: [number, number | null][], area = false): string {
 		let d = '';
 		let pen = false;
 		let firstX = 0;
 		let lastX = 0;
+		let lastT = -Infinity;
+		const gap = gapLimit(pts);
 		for (const [t, v] of pts) {
 			if (v === null || isNaN(v)) {
 				pen = false;
 				continue;
 			}
+			if (pen && t - lastT > gap) {
+				if (area) d += `L${lastX},${Y(lo)}L${firstX},${Y(lo)}Z`;
+				pen = false;
+			}
+			lastT = t;
 			const x = X(t),
 				y = Y(Math.min(Math.max(v, lo), hi));
 			if (!pen) firstX = x;
@@ -121,7 +135,8 @@
 	});
 	const tickLabel = (t: number) => {
 		const span = x1 - x0;
-		if (span > 120 * 24 * H) return new Intl.DateTimeFormat('en-GB', { month: 'short', year: '2-digit' }).format(new Date(t));
+		if (span > 500 * 24 * H && new Date(t).getUTCMonth() === 0) return String(new Date(t).getUTCFullYear());
+		if (span > 120 * 24 * H) return new Intl.DateTimeFormat('en-GB', { month: 'short', year: 'numeric' }).format(new Date(t));
 		if (xDays || span > 2 * 24 * H) return day(t);
 		return hm(t);
 	};

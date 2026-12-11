@@ -303,7 +303,8 @@ async def donki() -> dict:
                         arrival = arrival or e.get("estimatedShockArrivalTime")
             cmes.append({"id": c.get("activityID"), "start": c.get("startTime"), "note": (c.get("note") or "")[:400],
                          "speed": an.get("speed") if an else None, "half_angle": an.get("halfAngle") if an else None,
-                         "type": an.get("type") if an else None, "earth_directed": earth, "arrival": arrival,
+                         "type": an.get("type") if an else None, "earth_directed": earth or bool(arrival),
+                         "glancing": earth, "arrival": arrival,
                          "link": c.get("link")})
         flares = [{"id": f.get("flrID"), "class": f.get("classType"), "begin": f.get("beginTime"),
                    "peak": f.get("peakTime"), "end": f.get("endTime"), "region": f.get("activeRegionNum"),

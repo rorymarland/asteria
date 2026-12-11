@@ -8,16 +8,18 @@ import warnings
 
 from skyfield.api import EarthSatellite, Loader, wgs84
 
+from . import fetch
+from .config import settings
+
+# skyfield-data warns that its bundled Earth-orientation file has expired; Asteria uses the
+# built-in timescale, so that file is never read.
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     from skyfield_data import get_skyfield_data_path
 
-from . import fetch
-from .config import settings
-
-_loader = Loader(get_skyfield_data_path(), expire=False)
-ts = _loader.timescale(builtin=True)
-eph = _loader("de421.bsp")
+    _loader = Loader(get_skyfield_data_path(), expire=False)
+    ts = _loader.timescale(builtin=True)
+    eph = _loader("de421.bsp")
 EARTH, SUN = eph["earth"], eph["sun"]
 
 GROUPS = {

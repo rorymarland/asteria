@@ -121,6 +121,9 @@ async def cached(
     e = peek(key)
     now = time.time()
     if e is not None and now - e.fetched < ttl:
+        st = sources.get(source) if source else None
+        if st and (st.last_ok is None or st.last_ok < e.fetched):
+            st.last_ok = e.fetched  # served from the persistent cache after a restart
         return e.value, e.fetched, False
     lock = _locks.setdefault(key, asyncio.Lock())
     async with lock:

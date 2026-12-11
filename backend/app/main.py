@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from concurrent.futures import ProcessPoolExecutor
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
@@ -23,6 +24,17 @@ log = logging.getLogger("asteria")
 
 H = settings  # shorthand
 
+# Year-long event searches and satellite passes are CPU-bound. Running them in a separate
+# process keeps the API responsive while they compute (a thread would hold the GIL).
+_pool: ProcessPoolExecutor | None = None
+
+
+async def in_process(fn, *args):
+    global _pool
+    if _pool is None:
+        _pool = ProcessPoolExecutor(max_workers=1)
+    return await asyncio.get_running_loop().run_in_executor(_pool, fn, *args)
+
 
 def loc_args(lat: float | None, lon: float | None, elev: float | None) -> tuple[float, float, float]:
     return (H.home_lat if lat is None else lat, H.home_lon if lon is None else lon,
@@ -38,6 +50,7 @@ def loc_key(lat: float, lon: float) -> str:
 async def warm_loop() -> None:
     """Keep the live feeds warm so pages load instantly and data is continually updated."""
     tick = 0
+    await asyncio.sleep(5)
     while True:
         try:
             jobs = [feeds.space_weather(), feeds.aurora(H.home_lat, H.home_lon)]
@@ -66,6 +79,8 @@ async def lifespan(_: FastAPI):
     yield
     task.cancel()
     await fetch.close()
+    if _pool is not None:
+        _pool.shutdown(cancel_futures=True)
 
 
 app = FastAPI(title="Asteria", version=__version__, lifespan=lifespan)
@@ -184,7 +199,7 @@ async def events_api(lat: float | None = None, lon: float | None = None, elev: f
 
     async def produce():
         start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-        return await asyncio.to_thread(events.find_events, la, lo, el, start, days)
+        return await in_process(events.find_events, la, lo, el, start, days)
 
     v, f, s = await fetch.cached(f"events:{loc_key(la, lo)}:{today}:{days}", 12 * 3600, produce)
     return {"events": v, "computed": f}
@@ -228,7 +243,7 @@ async def passes(lat: float | None = None, lon: float | None = None, elev: float
         return {"passes": [], "error": "No satellite element sets available yet", "computed": None}
 
     async def produce():
-        return await asyncio.to_thread(satellites.compute_passes, sats, la, lo, el, d, H.pass_min_altitude, not all)
+        return await in_process(satellites.compute_passes, sats, la, lo, el, d, H.pass_min_altitude, not all)
 
     key = f"passes:{loc_key(la, lo)}:{groups}:{d}:{all}"
     v, f, s = await fetch.cached(key, 1800, produce, persist=True)
@@ -322,7 +337,7 @@ async def img(key: str):
 
 
 ALLOWED_REMOTE = ("https://apod.nasa.gov/", "https://epic.gsfc.nasa.gov/", "https://svs.gsfc.nasa.gov/",
-                  "https://upload.wikimedia.org/", "https://thespacedevs-prod.nyc3.digitaloceanspaces.com/",
+                  "https://upload.wikimedia.org/", "https://thumb.wikimedia.org/", "https://thespacedevs-prod.nyc3.digitaloceanspaces.com/",
                   "https://corquaid.github.io/", "https://img.youtube.com/")
 
 

@@ -240,7 +240,7 @@
 			<div class="crew">
 				{#each people.data.people as c}
 					<div class="person">
-						{#if c.image}<img src={proxied(c.image)} alt="" loading="lazy" />{/if}
+						{#if c.image}<img src={proxied(c.image)} alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.visibility = 'hidden')} />{/if}
 						<div>
 							<strong>{c.name}</strong>
 							<span class="muted">{[c.role, c.agency].filter(Boolean).join(', ')}</span>

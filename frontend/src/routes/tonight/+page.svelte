@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { api, proxied } from '$lib/api';
 	import { app, prefs, currentPlace } from '$lib/state.svelte';
-	import { hm, dayLong, compass, relative, km } from '$lib/format';
+	import { hm, dayLong, dayHm, compass, relative, km } from '$lib/format';
 	import Chart, { type Series, type Band } from '$lib/components/Chart.svelte';
 	import MoonDisc from '$lib/components/MoonDisc.svelte';
 	import { DSO_TYPES } from '$lib/sky/catalog';
@@ -12,6 +12,7 @@
 	let passes: any = $state(null);
 	let moonImg: any = $state(null);
 	let showers: any = $state(null);
+	let cmes: any[] = $state([]);
 	let error = $state('');
 
 	async function load() {
@@ -26,6 +27,9 @@
 		api('/api/aurora', {}, true).then((r) => (aurora = r)).catch(() => {});
 		api('/api/satellites/passes', { days: 2 }, true).then((r) => (passes = r)).catch(() => (passes = { passes: [], error: 'failed' }));
 		api('/api/showers').then((r) => (showers = r)).catch(() => {});
+		api('/api/donki')
+			.then((r) => (cmes = (r.data?.cmes ?? []).filter((c: any) => c.arrival && Date.parse(c.arrival) > Date.now() - 12 * 3600_000)))
+			.catch(() => {});
 		const mid = night.windows?.astronomical?.[0]?.start || night.sunset;
 		api('/api/moon', { t: mid }).then((r) => (moonImg = r)).catch(() => {});
 	}
@@ -209,6 +213,9 @@
 				{#if aurora?.ovation?.probability_view_north !== null && aurora?.ovation?.probability_view_north !== undefined}
 					<p>NOAA OVATION: {aurora.ovation.probability_view_north}% chance in the northern sky{aurora.ovation.oval_edge_lat ? `; oval edge near ${aurora.ovation.oval_edge_lat}°N` : ''}.</p>
 				{/if}
+				{#each cmes as c}
+					<p class="cme"><strong>CME {c.glancing ? 'glancing blow' : 'arrival'} expected {dayHm(c.arrival)}</strong>, which can lift aurora chances.</p>
+				{/each}
 				<a href="/space-weather">Space weather details</a>
 			</div>
 
@@ -381,6 +388,11 @@
 		font-stretch: 115%;
 		font-weight: 620;
 		font-size: 1.15rem;
+	}
+	.cme {
+		background: var(--star-soft);
+		padding: 6px 10px;
+		border-radius: var(--r-s);
 	}
 	.aw {
 		display: flex;

@@ -236,7 +236,7 @@
 			{#if obj.id === 'moon' && live?.phase !== undefined}
 				<MoonDisc phase={live.phase} size={180} illum={live.illum} />
 			{:else if wiki?.thumbnail}
-				<img class="hero" src={proxied(wiki.thumbnail.replace(/\/\d+px-/, '/640px-'))} alt={obj.name} onerror={(e) => ((e.currentTarget as HTMLImageElement).style.display = 'none')} />
+				<img class="hero" src={proxied(wiki.thumbnail.split('?')[0].replace(/\/\d+px-/, '/960px-'))} alt={obj.name} onerror={(e) => ((e.currentTarget as HTMLImageElement).style.display = 'none')} />
 			{/if}
 		</div>
 

@@ -56,6 +56,12 @@
 	const ssnSm = $derived((sw?.sunspots ?? []).map((r: any) => [Date.parse(r.month + '-15'), r.smoothed] as [number, number | null]));
 
 	const flareLetter = ['A', 'B', 'C', 'M', 'X'];
+	// CMEs with a predicted arrival still ahead (or within the last 12 hours)
+	const incoming = $derived(
+		(donki?.data?.cmes ?? [])
+			.filter((c: any) => c.arrival && Date.parse(c.arrival) > Date.now() - 12 * 3600_000)
+			.sort((a: any, b: any) => Date.parse(a.arrival) - Date.parse(b.arrival))
+	);
 	const unavailable = $derived(sw && sw.kp.now === null && !sw.kp.series.length);
 </script>
 
@@ -71,6 +77,13 @@
 	{#if unavailable}
 		<p class="empty">NOAA's Space Weather Prediction Center couldn't be reached, so live readings are missing. They'll appear as soon as the server can fetch them.</p>
 	{/if}
+
+	{#each incoming as c}
+		<div class="incoming">
+			<strong>CME {c.glancing ? 'glancing blow' : 'arrival'} predicted {dayHm(c.arrival)}</strong>
+			<span>{relative(c.arrival)}. Launched {dayHm(c.start)} at {c.speed ? `${Math.round(c.speed)} km/s` : 'unknown speed'}. Arrivals can lift Kp and bring aurora within a day; check AuroraWatch UK when it lands.</span>
+		</div>
+	{/each}
 
 	<section class="headline">
 		<div class="big">
@@ -185,7 +198,7 @@
 				<ul class="list">
 					{#each donki.data.cmes.slice(0, 8) as c}
 						<li>
-							<div class="lh"><strong>{dayHm(c.start)}</strong>{#if c.earth_directed}<span class="chip star">Earth-directed</span>{/if}</div>
+							<div class="lh"><strong>{dayHm(c.start)}</strong>{#if c.earth_directed}<span class="chip star">{c.glancing ? 'Glancing blow' : 'Earth-directed'}</span>{/if}</div>
 							<span class="muted">{c.speed ? `${Math.round(c.speed)} km/s` : ''}{c.half_angle ? `, half-angle ${c.half_angle}°` : ''}{c.arrival ? `. Predicted arrival ${dayHm(c.arrival)}` : ''}</span>
 							{#if c.note}<p>{c.note}</p>{/if}
 						</li>
@@ -232,6 +245,16 @@
 </main>
 
 <style>
+	.incoming {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		padding: 14px 18px;
+		margin-bottom: 14px;
+		border-radius: var(--r-m);
+		background: var(--star-soft);
+		box-shadow: inset 4px 0 0 var(--star);
+	}
 	.headline {
 		display: flex;
 		flex-wrap: wrap;
