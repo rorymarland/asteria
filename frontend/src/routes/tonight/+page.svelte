@@ -5,6 +5,8 @@
 	import Chart, { type Series, type Band } from '$lib/components/Chart.svelte';
 	import MoonDisc from '$lib/components/MoonDisc.svelte';
 	import { DSO_TYPES } from '$lib/sky/catalog';
+	import ScoreCard from '$lib/components/ScoreCard.svelte';
+	import { observing, loadObserving, loadHorizon, combined, placementTonight, type Placement } from '$lib/observing.svelte';
 
 	let night: any = $state(null);
 	let cond: any = $state(null);
@@ -13,6 +15,8 @@
 	let moonImg: any = $state(null);
 	let showers: any = $state(null);
 	let cmes: any[] = $state([]);
+	let score: any = $state(null);
+	let profile: number[] | null = $state(null);
 	let error = $state('');
 
 	async function load() {
@@ -24,6 +28,9 @@
 			return;
 		}
 		api('/api/conditions', {}, true).then((r) => (cond = r)).catch(() => {});
+		api('/api/score', { bortle: currentPlace().bortle ?? undefined }, true).then((r) => (score = r)).catch(() => {});
+		loadObserving();
+		loadHorizon().then((h) => (profile = combined(h)));
 		api('/api/aurora', {}, true).then((r) => (aurora = r)).catch(() => {});
 		api('/api/satellites/passes', { days: 2 }, true).then((r) => (passes = r)).catch(() => (passes = { passes: [], error: 'failed' }));
 		api('/api/showers').then((r) => (showers = r)).catch(() => {});
@@ -41,6 +48,16 @@
 	});
 
 	const place = $derived(app.places.length ? currentPlace() : null);
+
+	// Objects from the observing list, with where they sit tonight
+	const fromList = $derived.by(() => {
+		if (!night) return [];
+		const start = Math.max(Date.now(), Date.parse(night.sunset ?? '') || Date.now());
+		return observing.list
+			.map((it) => ({ it, p: placementTonight(it, profile, start) as Placement | null }))
+			.filter((x) => x.p)
+			.sort((a, b) => (b.p!.hours - a.p!.hours) || (b.p!.bestAlt - a.p!.bestAlt));
+	});
 	const t = (s: string | null) => (s ? Date.parse(s) : 0);
 
 	const bands: Band[] = $derived.by(() => {
@@ -170,6 +187,8 @@
 	{#if error}<p class="empty">{error}</p>{/if}
 
 	{#if night}
+		{#if score}<div class="scorewrap"><ScoreCard data={score} /></div>{/if}
+
 		<p class="lede">{summary}</p>
 
 		<section class="section">
@@ -275,7 +294,7 @@
 			<div class="panel flush">
 				<table class="data">
 					<thead>
-						<tr><th>Planet</th><th>Magnitude</th><th>In</th><th>Rises</th><th>Highest</th><th>Sets</th><th>Best tonight</th><th></th></tr>
+						<tr><th>Planet</th><th>Magnitude</th><th>In</th><th>Rises</th><th>Highest</th><th>Sets</th>{#if night.local_horizon}<th>Clear of your horizon</th>{/if}<th>Best tonight</th><th></th></tr>
 					</thead>
 					<tbody>
 						{#each night.planets as p}
@@ -286,6 +305,7 @@
 								<td>{hm(p.rise)}</td>
 								<td>{hm(p.transit)} at {p.transit_alt.toFixed(0)}°</td>
 								<td>{hm(p.set)}</td>
+								{#if night.local_horizon}<td>{p.clear_from ? `${hm(p.clear_from)}–${hm(p.clear_until)}` : 'Hidden'}</td>{/if}
 								<td>{p.visible ? `${hm(p.best_time)}, ${p.best_alt.toFixed(0)}° up` : p.elongation < 12 ? 'Too close to the Sun' : 'Below the horizon in darkness'}</td>
 								<td><a href="/?focus={p.id}">Show</a></td>
 							</tr>
@@ -293,6 +313,30 @@
 					</tbody>
 				</table>
 			</div>
+		</section>
+
+		<section class="section">
+			<h2>From your observing list</h2>
+			{#if fromList.length}
+				<div class="panel flush">
+					<table class="data">
+						<thead><tr><th>Object</th><th>Clear of your horizon</th><th>Highest in darkness</th><th>Good hours</th><th></th></tr></thead>
+						<tbody>
+							{#each fromList as { it, p }}
+								<tr class:dim={!p || p.hours < 0.5}>
+									<td><a href="/objects/{encodeURIComponent(it.id)}"><strong>{it.name}</strong></a></td>
+									<td>{p?.clearFrom ? `${hm(p.clearFrom)}–${hm(p.clearUntil)}` : 'Not tonight'}</td>
+									<td>{p?.bestTime ? `${p.bestAlt.toFixed(0)}° ${compass(p.bestAz)} at ${hm(p.bestTime)}` : '—'}</td>
+									<td>{p ? p.hours.toFixed(1) : '0'} h</td>
+									<td><a href="/?focus={encodeURIComponent(it.id)}">Show</a></td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{:else}
+				<p class="empty">Star objects in the sky view or on their pages to build your observing list. They'll show here with where they sit tonight. <a href="/observing">Open your list</a></p>
+			{/if}
 		</section>
 
 		<section class="section">
@@ -341,6 +385,9 @@
 <style>
 	.date {
 		color: var(--muted) !important;
+	}
+	.scorewrap {
+		margin-bottom: 22px;
 	}
 	.times {
 		display: flex;

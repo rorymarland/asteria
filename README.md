@@ -8,15 +8,20 @@ Everything is computed or fetched by the server on your NAS, so the browser only
 
 | Page | What it shows |
 | --- | --- |
-| **Sky** | Your real skyline, computed from elevation data out to 50 km, with named peaks, castles and towers from OpenStreetMap placed where they stand and bearing ticks every 10°, so you can line the sky up with what you see. A see-through-ground mode shows everything below the horizon. Interactive stereographic sky: drag to look around, scroll or pinch to zoom (1° to 200°), tap anything for details. Real daylight and twilight colours from the Sun's altitude, moonlight and light-pollution limits on visible stars, refraction near the horizon. A twilight-coloured timeline scrubs from one noon to the next, with playback up to 1 hour per second. Search, follow mode, meteor radiants, satellite paths, and a phone mode that follows where you point. |
-| **Tonight** | Darkness windows, a plain-English summary of the night, altitude curves for the Moon and planets, the Moon's phase, cloud cover by layer, seeing and transparency, aurora chance, active meteor showers, visible satellite passes and the best Messier targets. |
+| **Sky** | Your real skyline, computed from elevation data out to 50 km, with named peaks, castles and towers from OpenStreetMap placed where they stand and bearing ticks every 10°, so you can line the sky up with what you see. A see-through-ground mode shows everything below the horizon. You can paint your own trees and buildings onto the skyline; rise times, "clear of your horizon" times and Tonight's planet table all use them. Tonight's paths of the Moon and planets are drawn with hourly marks, along with the path of whatever you select. Interactive stereographic sky: drag to look around, scroll or pinch to zoom (1° to 200°), tap anything for details. Real daylight and twilight colours from the Sun's altitude, moonlight and light-pollution limits on visible stars, refraction near the horizon. A twilight-coloured timeline scrubs from one noon to the next, with playback up to 1 hour per second. Search, follow mode, meteor radiants, satellite paths, and a phone mode that follows where you point. |
+| **Tonight** | A 0–100 stargazing score for tonight and the next two nights, from cloud (the average of five forecast models, with their agreement shown as confidence), darkness, moonlight, transparency and light pollution; the best window; your observing list placed for tonight; darkness windows, a plain-English summary of the night, altitude curves for the Moon and planets, the Moon's phase, cloud cover by layer, seeing and transparency, aurora chance, active meteor showers, visible satellite passes and the best Messier targets. |
 | **Events** | A year of events for your location: Moon phases and supermoons, eclipses with local visibility, meteor shower peaks with moonlight, oppositions, elongations, conjunctions, seasons, launches, spaceflight events and asteroid flybys. Each one can be opened in the sky view or added to your calendar. |
 | **Satellites** | Live world map with the day/night terminator, ground tracks and visibility footprints, five-day pass predictions with brightness, and who is in space right now. |
 | **Space weather** | Kp now, past week and forecast, solar wind speed, density and Bz, GOES X-ray flux, NOAA R/S/G scales, AuroraWatch UK status and magnetometer activity, OVATION aurora probability for your location, CMEs and flares, alerts, the sunspot cycle, and live images of the Sun. |
 | **Spaceflight** | Launch countdown and schedule, dockings and spacewalks, close-approaching asteroids and recent fireballs. |
 | **Images** | NASA's Astronomy Picture of the Day, Earth from DSCOVR, and live solar and aurora imagery. |
 | **Objects** | A page for every planet, Messier/NGC object, named star and constellation: live position, rise/transit/set, 24-hour altitude chart, physical data and a Wikipedia summary. |
-| **Settings** | Saved observing places (with Bortle class), theme, and the live status of every data source. |
+| **Observing** | Your list of objects to find, ranked by how well placed they are tonight and clear of your skyline, and a log of what you've seen (rating, seeing, equipment, notes, with the night's score and cloud saved alongside). |
+| **Settings** | Saved observing places (with Bortle class), alerts, theme, and the live status of every data source. |
+
+### Alerts
+
+Asteria can push to your phone (ntfy) or email you (SMTP) when tonight's score passes your threshold with the models agreeing, when AuroraWatch UK reaches your chosen level, minutes before a bright ISS pass, when a CME is forecast to reach Earth, and with a morning digest of the day's highlights. Set `NTFY_URL` and/or the SMTP variables in `.env`, then choose rules in Settings. Each alert is sent once, with optional quiet hours.
 
 Light theme by default, with a dark theme and a red night-vision mode for use outside. Night vision (press N, or the eye button on the sky) turns every pixel red-only: the sky is converted in the renderer, pages pass through a luminance-to-red colour matrix, and brightness is adjustable from 25% to 100%.
 
@@ -44,6 +49,8 @@ All free and public. Optional keys only raise rate limits.
 | [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) | Elevation model for the local skyline (cached on disk) |
 | [OpenStreetMap Overpass API](https://overpass-api.de) | Named peaks, castles, towers and lighthouses on the skyline |
 | [IMO](https://www.imo.net) working list | Meteor shower radiants, rates and peak solar longitudes |
+
+Events can be searched and refined by object, darkness, conjunction separation, meteor rate and moonlight.
 
 Every upstream response is cached on disk in `/data`, so a source that goes down falls back to its last good data and restarts don't re-hit the APIs.
 

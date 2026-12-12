@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import astro, events, feeds, fetch, horizon, locations, satellites
+from . import alerts, astro, events, feeds, fetch, horizon, locations, observing, satellites, score
 from .config import settings
 
 __version__ = "0.1.0"
@@ -74,12 +74,45 @@ async def warm_loop() -> None:
         await asyncio.sleep(300)
 
 
+def place_by_id(pid: str) -> dict:
+    return next((p for p in locations.all_locations() if p["id"] == pid), locations.home())
+
+
+async def _alert_passes(place: dict) -> list[dict]:
+    r = await passes(place["lat"], place["lon"], place.get("elevation", 0), 2, "stations,visual", False)
+    return r.get("passes", [])
+
+
+async def _alert_events(place: dict) -> list[dict]:
+    r = await events_api(place["lat"], place["lon"], place.get("elevation", 0), 3)
+    return r["events"]
+
+
+async def alert_loop() -> None:
+    await asyncio.sleep(30)
+    while True:
+        try:
+            await alerts.check(
+                place_by_id,
+                lambda p: nightly_scores(p["lat"], p["lon"], p.get("elevation", 0), p.get("bortle")),
+                _alert_passes,
+                lambda p: feeds.aurora(p["lat"], p["lon"]),
+                feeds.donki,
+                _alert_events,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("alert loop error: %s", exc)
+        await asyncio.sleep(120)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     task = asyncio.create_task(warm_loop())
+    alert_task = asyncio.create_task(alert_loop())
     yield
     task.cancel()
+    alert_task.cancel()
     await fetch.close()
     if _pool is not None:
         _pool.shutdown(cancel_futures=True)
@@ -186,7 +219,7 @@ async def tonight(lat: float | None = None, lon: float | None = None, elev: floa
     hit = _tonight_cache.get(key)
     if hit and time.time() - hit[0] < 600:
         return hit[1]
-    res = await asyncio.to_thread(astro.tonight, la, lo, el, day, zone)
+    res = await asyncio.to_thread(astro.tonight, la, lo, el, day, zone, local_horizon(la, lo, el))
     _tonight_cache[key] = (time.time(), res)
     if len(_tonight_cache) > 64:
         _tonight_cache.pop(next(iter(_tonight_cache)))
@@ -205,6 +238,99 @@ async def events_api(lat: float | None = None, lon: float | None = None, elev: f
 
     v, f, s = await fetch.cached(f"events:{loc_key(la, lo)}:{today}:{days}", 12 * 3600, produce)
     return {"events": v, "computed": f}
+
+
+@app.get("/api/score")
+async def score_api(lat: float | None = None, lon: float | None = None, elev: float | None = None,
+                    bortle: int | None = None):
+    la, lo, el = loc_args(lat, lon, elev)
+    return await nightly_scores(la, lo, el, bortle)
+
+
+async def nightly_scores(la: float, lo: float, el: float, bortle: int | None) -> dict:
+    cond, aur, sw = await asyncio.gather(feeds.conditions(la, lo), feeds.aurora(la, lo), feeds.space_weather())
+    nights = await asyncio.to_thread(
+        score.nightly, la, lo, el, bortle, H.timezone,
+        cond["hourly"].get("data"), cond["models"].get("data"), cond["astro"].get("data"),
+        ((aur.get("aurorawatch") or {}).get("data") or {}).get("status"), sw["kp"]["forecast"])
+    return {"nights": nights, "models": (cond["models"].get("data") or {}).get("models"),
+            "models_error": cond["models"].get("error")}
+
+
+@app.get("/api/alerts")
+async def alerts_get():
+    entries = alerts.read_log()
+    return {"rules": alerts.load_rules(), "channels": alerts.channels_configured(),
+            "public_url": bool(alerts.PUBLIC_URL), "log": list(reversed(entries[-40:]))}
+
+
+@app.put("/api/alerts")
+async def alerts_put(rules: dict):
+    return {"rules": alerts.save_rules(rules)}
+
+
+@app.post("/api/alerts/test")
+async def alerts_test():
+    if not any(alerts.channels_configured().values()):
+        raise HTTPException(400, "No alert channel configured. Set NTFY_URL or SMTP settings in .env")
+    return await alerts.send(f"test:{time.time()}", "test", "Asteria test alert",
+                             "If you can read this, alerts are working.", tags="white_check_mark", path="/settings")
+
+
+# ------------------------------------------------------------------ observing list, log, obstructions
+
+@app.get("/api/observing")
+async def observing_get():
+    return observing.get()
+
+
+@app.post("/api/observing/list")
+async def observing_add(item: observing.ListItem):
+    return observing.add_item(item)
+
+
+@app.delete("/api/observing/list/{item_id}")
+async def observing_remove(item_id: str):
+    return observing.remove_item(item_id)
+
+
+@app.post("/api/observing/log")
+async def observing_log(entry: observing.LogEntry):
+    return observing.add_log(entry)
+
+
+@app.delete("/api/observing/log/{entry_id}")
+async def observing_unlog(entry_id: str):
+    return observing.remove_log(entry_id)
+
+
+@app.get("/api/obstructions")
+async def obstructions_get(lat: float | None = None, lon: float | None = None):
+    la, lo, _ = loc_args(lat, lon, None)
+    return {"alt": observing.get_obstructions(la, lo), "az_step": 0.5}
+
+
+@app.put("/api/obstructions")
+async def obstructions_put(body: dict, lat: float | None = None, lon: float | None = None):
+    la, lo, _ = loc_args(lat, lon, None)
+    try:
+        alt = observing.set_obstructions(la, lo, body.get("alt"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _tonight_cache.clear()
+    return {"alt": alt, "az_step": 0.5}
+
+
+def local_horizon(lat: float, lon: float, elev: float) -> list[float] | None:
+    """Terrain skyline (if already computed) combined with the user's obstructions."""
+    terrain = fetch.peek(f"horizon:{round(lat, 4):.3f},{round(lon, 4):.3f},{elev:.0f}")
+    t = (terrain.value or {}).get("alt") if terrain else None
+    o = observing.get_obstructions(lat, lon)
+    if not t and not o:
+        return None
+    t = t or [0.0] * observing.STEPS
+    o = o or [0.0] * observing.STEPS
+    return [max(a, b) for a, b in zip(t, o)]
 
 
 @app.get("/api/showers")

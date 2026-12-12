@@ -5,6 +5,8 @@
 	import { age } from '$lib/format';
 
 	let sources: any = $state(null);
+	let al: any = $state(null);
+	let alMsg = $state('');
 	let form = $state({ id: '', name: '', lat: '', lon: '', elevation: '0', bortle: '', notes: '' });
 	let msg = $state('');
 	let timer: ReturnType<typeof setInterval>;
@@ -12,8 +14,33 @@
 	async function loadSources() {
 		sources = await api('/api/sources').catch(() => null);
 	}
+	async function loadAlerts() {
+		al = await api('/api/alerts').catch(() => null);
+	}
+	async function saveAlerts() {
+		alMsg = '';
+		try {
+			const r = await send('/api/alerts', 'PUT', al.rules);
+			al.rules = r.rules;
+			alMsg = 'Alert settings saved.';
+		} catch (e) {
+			alMsg = `Couldn't save: ${e}`;
+		}
+	}
+	async function testAlert() {
+		alMsg = 'Sending a test alert…';
+		try {
+			const r = await send('/api/alerts/test', 'POST');
+			alMsg = Object.entries(r.channels).map(([k, v]) => `${k}: ${v}`).join(', ');
+			loadAlerts();
+		} catch (e) {
+			alMsg = `${e}`.replace(/^Error: \d+ /, '');
+		}
+	}
+
 	onMount(() => {
 		loadSources();
+		loadAlerts();
 		timer = setInterval(loadSources, 30_000);
 	});
 	onDestroy(() => clearInterval(timer));
@@ -137,6 +164,95 @@
 	</section>
 
 	<section class="section">
+		<h2>Alerts</h2>
+		{#if al}
+			<div class="panel alerts">
+				<div class="chan">
+					<span class="chip" class:on={al.channels.ntfy}>ntfy {al.channels.ntfy ? 'connected' : 'not set up'}</span>
+					<span class="chip" class:on={al.channels.email}>Email {al.channels.email ? 'connected' : 'not set up'}</span>
+					{#if !al.channels.ntfy && !al.channels.email}
+						<p class="muted small">Add <code>NTFY_URL</code> (for example <code>https://ntfy.sh/your-secret-topic</code>, then subscribe to that topic in the ntfy iPhone app) or SMTP settings to <code>.env</code>, then redeploy. Set <code>PUBLIC_URL</code> too so tapping an alert opens Asteria.</p>
+					{/if}
+				</div>
+				<div class="rules">
+					<label class="row">
+						<span>For place</span>
+						<select bind:value={al.rules.place_id}>
+							{#each app.places as p}<option value={p.id}>{p.name}</option>{/each}
+						</select>
+					</label>
+					<div class="rule">
+						<label class="tog"><input type="checkbox" bind:checked={al.rules.score.enabled} /> <strong>Good night to go out</strong></label>
+						<div class="params">
+							<label>Score at least <input type="number" min="30" max="95" step="5" bind:value={al.rules.score.threshold} /></label>
+							<label>Model agreement
+								<select bind:value={al.rules.score.min_confidence}>
+									<option value="low">Any</option>
+									<option value="medium">Broadly agree</option>
+									<option value="high">Agree</option>
+								</select>
+							</label>
+							<label>Send after <input type="time" bind:value={al.rules.score.send_after} /></label>
+						</div>
+					</div>
+					<div class="rule">
+						<label class="tog"><input type="checkbox" bind:checked={al.rules.aurora.enabled} /> <strong>Aurora</strong></label>
+						<div class="params">
+							<label>AuroraWatch UK at
+								<select bind:value={al.rules.aurora.level}>
+									<option value="yellow">Yellow or above</option>
+									<option value="amber">Amber or above</option>
+									<option value="red">Red only</option>
+								</select>
+							</label>
+						</div>
+					</div>
+					<div class="rule">
+						<label class="tog"><input type="checkbox" bind:checked={al.rules.iss.enabled} /> <strong>ISS and space station passes</strong></label>
+						<div class="params">
+							<label>Minutes before <input type="number" min="2" max="60" bind:value={al.rules.iss.lead_minutes} /></label>
+							<label>Brighter than magnitude <input type="number" min="-4" max="2" step="0.5" bind:value={al.rules.iss.max_mag} /></label>
+						</div>
+					</div>
+					<div class="rule">
+						<label class="tog"><input type="checkbox" bind:checked={al.rules.cme.enabled} /> <strong>CME heading for Earth</strong></label>
+					</div>
+					<div class="rule">
+						<label class="tog"><input type="checkbox" bind:checked={al.rules.events.enabled} /> <strong>Morning digest of today's highlights</strong></label>
+						<div class="params"><label>Send at <input type="time" bind:value={al.rules.events.send_at} /></label></div>
+					</div>
+					<div class="rule">
+						<label class="tog"><input type="checkbox" bind:checked={al.rules.quiet.enabled} /> <strong>Quiet hours</strong> <span class="muted">(aurora still gets through)</span></label>
+						<div class="params">
+							<label>From <input type="time" bind:value={al.rules.quiet.from} /></label>
+							<label>To <input type="time" bind:value={al.rules.quiet.to} /></label>
+						</div>
+					</div>
+				</div>
+				<div class="pa">
+					<button class="btn primary" onclick={saveAlerts}>Save alert settings</button>
+					<button class="btn" onclick={testAlert}>Send a test alert</button>
+				</div>
+				{#if alMsg}<p class="muted">{alMsg}</p>{/if}
+				{#if al.log.length}
+					<h3 class="cat">Recent alerts</h3>
+					<table class="data">
+						<tbody>
+							{#each al.log as e}
+								<tr class:dim={!e.ok}>
+									<td class="st">{age(e.time)}</td>
+									<td><strong>{e.title}</strong><br /><span class="muted">{e.body}</span></td>
+									<td class="muted">{Object.entries(e.channels).map(([k, v]) => `${k}: ${v}`).join(', ')}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				{/if}
+			</div>
+		{/if}
+	</section>
+
+	<section class="section">
 		<h2>Display</h2>
 		<div class="panel prefs">
 			<label>
@@ -195,6 +311,57 @@
 </main>
 
 <style>
+	.alerts .chan {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		align-items: center;
+		margin-bottom: 12px;
+	}
+	.small {
+		font-size: 0.85rem;
+		margin: 6px 0 0;
+		flex-basis: 100%;
+	}
+	.rules {
+		display: grid;
+		gap: 4px;
+	}
+	.rule {
+		padding: 10px 0;
+		border-top: 1px solid var(--rule);
+	}
+	.rule .params {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px 18px;
+		margin: 6px 0 0 26px;
+	}
+	.rule .params label,
+	.row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		font-size: 0.88rem;
+		color: var(--ink-2);
+	}
+	.rule input[type='number'] {
+		width: 72px;
+	}
+	.rule input,
+	.rule select,
+	.row select {
+		border: 1px solid var(--rule);
+		background: var(--surface-2);
+		border-radius: var(--r-s);
+		padding: 5px 8px;
+		color: var(--ink);
+	}
+	.tog {
+		display: flex;
+		gap: 8px;
+		align-items: center;
+	}
 	.places {
 		list-style: none;
 		padding: 0;

@@ -32,6 +32,7 @@ export interface Layers {
 	landmarks: boolean;
 	bearings: boolean;
 	seeThrough: boolean;
+	paths: boolean;
 }
 
 export interface Prefs {
@@ -66,7 +67,8 @@ const DEFAULT: Prefs = {
 		terrain: true,
 		landmarks: true,
 		bearings: true,
-		seeThrough: false
+		seeThrough: false,
+		paths: true
 	},
 	satGroups: ['stations', 'visual'],
 	magBoost: 0,

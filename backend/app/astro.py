@@ -155,7 +155,16 @@ def _search_alt(obs, direction, start, alt):
     return ae.SearchAltitude(ae.Body.Sun, obs, direction, start, 1.0, alt)
 
 
-def tonight(lat: float, lon: float, elev: float, day: date | None, tz: str) -> dict:
+def horizon_at(profile: list[float] | None, az: float) -> float:
+    """Local horizon altitude (terrain plus obstructions) at an azimuth; 0 when unknown."""
+    if not profile:
+        return 0.0
+    n = len(profile)
+    return float(profile[int(round(az / (360 / n))) % n])
+
+
+def tonight(lat: float, lon: float, elev: float, day: date | None, tz: str,
+            local_horizon: list[float] | None = None) -> dict:
     zone = ZoneInfo(tz)
     if day is None:
         now_local = datetime.now(zone)
@@ -181,8 +190,16 @@ def tonight(lat: float, lon: float, elev: float, day: date | None, tz: str) -> d
     times = [start.AddDays(i * (end.ut - start.ut) / n) for i in range(n + 1)]
 
     curves: dict[str, list[float]] = {}
+    azimuths: dict[str, list[float]] = {}
     for b in BODIES:
-        curves[b.name.lower()] = [round(horizontal(b, tt, obs)[0], 2) for tt in times]
+        hz = [horizontal(b, tt, obs) for tt in times]
+        curves[b.name.lower()] = [round(h[0], 2) for h in hz]
+        azimuths[b.name.lower()] = [round(h[1], 1) for h in hz]
+
+    def clear_span(key: str, idx: list[int]) -> tuple[str | None, str | None]:
+        """First and last moments a body is above the local horizon within the given steps."""
+        up = [i for i in idx if curves[key][i] > horizon_at(local_horizon, azimuths[key][i]) + 0.5]
+        return (iso(times[up[0]]), iso(times[up[-1]])) if up else (None, None)
     sun_curve = curves["sun"]
     moon_curve = curves["moon"]
 
@@ -206,6 +223,8 @@ def tonight(lat: float, lon: float, elev: float, day: date | None, tz: str) -> d
     mid = times[len(times) // 2]
     moon = body_state(ae.Body.Moon, mid, obs)
     moon.update(rise_transit_set(ae.Body.Moon, obs, t0))
+    if local_horizon:
+        moon["clear_from"], moon["clear_until"] = clear_span("moon", list(range(len(times))))
 
     planets = []
     dark_idx = [i for i, s in enumerate(sun_curve) if s < -6] or list(range(len(times)))
@@ -216,7 +235,11 @@ def tonight(lat: float, lon: float, elev: float, day: date | None, tz: str) -> d
         st.update(rise_transit_set(b, obs, t0))
         st["best_time"] = iso(times[best])
         st["best_alt"] = c[best]
-        visible_steps = [i for i in dark_idx if c[i] > 8]
+        k = b.name.lower()
+        visible_steps = [i for i in dark_idx
+                         if c[i] > max(8.0, horizon_at(local_horizon, azimuths[k][i]) + 1)]
+        if local_horizon:
+            st["clear_from"], st["clear_until"] = clear_span(k, dark_idx)
         st["visible"] = bool(visible_steps) and st["elongation"] > 12
         st["visible_hours"] = round(len(visible_steps) / 6, 1)
         planets.append(st)
@@ -229,6 +252,8 @@ def tonight(lat: float, lon: float, elev: float, day: date | None, tz: str) -> d
         best_alt, best_i = -90.0, None
         for i in sample:
             h = ae.Horizon(times[i], obs, d["ra"] / 15, d["dec"], ae.Refraction.Normal)
+            if h.altitude <= horizon_at(local_horizon, h.azimuth) + 2:
+                continue  # hidden behind hills, trees or buildings at this time
             if h.altitude > best_alt:
                 best_alt, best_i = h.altitude, i
         if best_alt < 30 or best_i is None:
@@ -256,4 +281,5 @@ def tonight(lat: float, lon: float, elev: float, day: date | None, tz: str) -> d
         "planets": planets,
         "targets": targets[:16],
         "curves": {"times": [iso(t) for t in times], **curves},
+        "local_horizon": bool(local_horizon),
     }

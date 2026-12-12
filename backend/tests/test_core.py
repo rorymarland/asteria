@@ -156,3 +156,83 @@ def test_horizon_profile_synthetic_hill():
     names = [x["name"] for x in lms]
     assert "Test Hill" in names and "Hidden Mast" not in names
     assert abs(lms[0]["az"] - 90) < 0.5
+
+
+def test_score_clear_dark_night_beats_cloudy():
+    from datetime import datetime, timedelta, timezone
+    from app import score
+
+    start = datetime(2026, 12, 14, 18, tzinfo=timezone.utc)
+    hours = [(start + timedelta(hours=i)).strftime("%Y-%m-%dT%H:%M") for i in range(14)]
+    def models(clouds):
+        return {"models": ["A", "B"], "hours": [
+            {"time": t + "Z", "models": {"A": c, "B": c + 10}, "mean": c + 5, "min": c, "max": c + 10, "spread": 10,
+             "low_mean": c} for t, c in zip(hours, clouds)]}
+    clear = score.nightly(55.95, -3.19, 50, 4, "Europe/London", None, models([0] * 14), None)
+    cloudy = score.nightly(55.95, -3.19, 50, 4, "Europe/London", None, models([90] * 14), None)
+    assert clear and cloudy
+    assert clear[0]["score"] >= 75 and clear[0]["confidence"] == "high"
+    assert cloudy[0]["score"] < 20
+    # a clear gap shows up as the best window
+    gap = [90] * 5 + [0, 0, 0] + [90] * 6
+    g = score.nightly(55.95, -3.19, 50, 4, "Europe/London", None, models(gap), None)[0]
+    assert g["best_window"]["start"].startswith("2026-12-14T23")
+
+
+def test_alert_rules_merge_and_quiet(tmp_path, monkeypatch):
+    from datetime import datetime
+    from app import alerts
+    monkeypatch.setattr(alerts, "RULES_PATH", tmp_path / "alerts.json")
+    r = alerts.save_rules({"score": {"threshold": 80}, "bogus": 1})
+    assert r["score"]["threshold"] == 80 and r["score"]["enabled"] is True and "bogus" not in r
+    q = {"quiet": {"enabled": True, "from": "23:00", "to": "06:00"}}
+    assert alerts._quiet(datetime(2026, 1, 1, 2, 0), q) and not alerts._quiet(datetime(2026, 1, 1, 12, 0), q)
+
+
+def test_alert_check_sends_once(tmp_path, monkeypatch):
+    """Score, ISS, aurora and CME rules fire once each and are not repeated."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from app import alerts
+
+    monkeypatch.setattr(alerts, "RULES_PATH", tmp_path / "rules.json")
+    monkeypatch.setattr(alerts, "LOG_PATH", tmp_path / "log.json")
+    monkeypatch.setattr(alerts, "NTFY_URL", "http://ntfy.test/topic")
+    sent = []
+
+    async def fake_ntfy(title, body, tags, priority, path):
+        sent.append(title)
+
+    monkeypatch.setattr(alerts, "_ntfy", fake_ntfy)
+    now = datetime.now(timezone.utc)
+    today = (now.astimezone(alerts.ZoneInfo(alerts.settings.timezone)) - timedelta(hours=12)).date().isoformat()
+    alerts.save_rules({"score": {"send_after": "00:00"}, "events": {"enabled": False}})
+    monkeypatch.setattr(alerts, "_after", lambda local, hhmm: True)
+
+    place = {"id": "home", "name": "Edinburgh", "lat": 55.95, "lon": -3.19, "elevation": 50}
+
+    async def scores(p):
+        return {"nights": [{"date": today, "score": 82, "label": "Excellent", "confidence": "high",
+                            "summary": "Clear.", "best_window": {"start": now.isoformat(), "end": (now + timedelta(hours=3)).isoformat()}}]}
+
+    async def passes(p):
+        rise = (now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+        return [{"name": "ISS (ZARYA)", "norad": 25544, "group": "stations", "visible": True, "mag": -3.2,
+                 "rise": {"time": rise, "az": 250, "alt": 10}, "max": {"time": rise, "az": 180, "alt": 60}}]
+
+    async def aurora(p):
+        return {"aurorawatch": {"data": {"status": "amber"}}, "ovation": {"probability_view_north": 30}}
+
+    async def donki():
+        return {"data": {"cmes": [{"id": "CME-1", "arrival": (now + timedelta(days=1)).isoformat(), "speed": 800}]}}
+
+    async def events(p):
+        return []
+
+    args = (lambda pid: place, scores, passes, aurora, donki, events)
+    first = asyncio.run(alerts.check(*args))
+    titles = " | ".join(e["title"] for e in first)
+    assert len(first) == 4, titles
+    assert "Excellent night" in titles and "ISS pass" in titles and "Aurora alert" in titles and "CME" in titles
+    again = asyncio.run(alerts.check(*args))
+    assert again == [], "nothing repeats"

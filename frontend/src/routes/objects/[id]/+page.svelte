@@ -7,6 +7,7 @@
 	import { hm, dayHm, compass, raStr, decStr, km, relative } from '$lib/format';
 	import Chart, { type Band } from '$lib/components/Chart.svelte';
 	import MoonDisc from '$lib/components/MoonDisc.svelte';
+	import { onList, toggleList, loadObserving } from '$lib/observing.svelte';
 
 	const BODIES: Record<string, A.Body> = {
 		sun: A.Body.Sun,
@@ -52,6 +53,7 @@
 	const id = $derived(decodeURIComponent(page.params.id ?? ''));
 
 	$effect(() => {
+		loadObserving();
 		loadFullCatalog().then((c) => (cat = c));
 		const t = setInterval(() => (now = Date.now()), 30_000);
 		return () => clearInterval(t);
@@ -230,6 +232,9 @@
 				{#if wiki?.description}<p class="desc">{wiki.description}</p>{/if}
 				<div class="cta">
 					<a class="btn primary" href="/?focus={encodeURIComponent(obj.id)}">Show in the sky</a>
+					<button class="btn" class:on={onList(obj.id)} onclick={() => obj && toggleList({ id: obj.id, name: obj.name, kind: obj.kind === 'body' ? (obj.id === 'moon' ? 'moon' : obj.id === 'sun' ? 'sun' : 'planet') : obj.kind, ra: obj.ra ?? null, dec: obj.dec ?? null })}>
+						{onList(obj.id) ? '★ On your list' : '☆ Add to list'}
+					</button>
 					{#if wiki?.url}<a class="btn" href={wiki.url} target="_blank" rel="noopener">Wikipedia</a>{/if}
 				</div>
 			</div>
@@ -341,6 +346,10 @@
 	}
 	.cta a.primary {
 		color: var(--paper);
+	}
+	.cta .btn.on {
+		border-color: var(--star);
+		background: var(--star-soft);
 	}
 	.hero {
 		width: 280px;

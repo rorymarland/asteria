@@ -8,6 +8,8 @@
 	import { api } from '$lib/api';
 	import { hm, dayLong, compass, raStr, decStr, km } from '$lib/format';
 	import Timeline from '$lib/components/Timeline.svelte';
+	import { send } from '$lib/api';
+	import { onList, toggleList, loadObserving, horizonAt, forgetHorizon, BODY } from '$lib/observing.svelte';
 
 	let canvas: HTMLCanvasElement | undefined = $state();
 	let wrap: HTMLDivElement | undefined = $state();
@@ -42,6 +44,7 @@
 		['landmarks', 'Landmarks on the skyline'],
 		['bearings', 'Bearing ticks every 10°'],
 		['seeThrough', 'See through the ground'],
+		['paths', "Tonight's paths (Moon and planets)"],
 		['constellations', 'Constellation lines'],
 		['constellationNames', 'Constellation names'],
 		['starNames', 'Star names'],
@@ -101,6 +104,161 @@
 	}
 
 	let skylineInfo = $state('');
+	let obstructions: number[] | null = $state.raw(null);
+
+	// ------------------------------------------------------------ obstruction editor
+	let editing = $state(false);
+	let brush: 'raise' | 'erase' = $state('raise');
+	let editBuffer: number[] = [];
+	let editMsg = $state('');
+
+	function startEdit() {
+		editing = true;
+		editBuffer = obstructions ? [...obstructions] : new Array(720).fill(0);
+		if (sky) {
+			sky.obstructions = editBuffer;
+			// look at the horizon so there is something to paint on
+			if (sky.view.alt > 30) sky.view.alt = 8;
+			sky.view.fov = Math.min(Math.max(sky.view.fov, 60), 110);
+		}
+		prefs.layers.horizon = true;
+		select(null);
+		panelOpen = false;
+		dirty = true;
+	}
+
+	function paintAt(clientX: number, clientY: number) {
+		if (!sky) return;
+		const r = canvas!.getBoundingClientRect();
+		const { alt, az } = sky.unproject(clientX - r.left, clientY - r.top);
+		const width = Math.max(0.5, sky.view.fov / 70); // degrees either side
+		const c = Math.round(az / 0.5);
+		const span = Math.round(width / 0.5);
+		for (let k = -span; k <= span; k++) {
+			const i = (((c + k) % 720) + 720) % 720;
+			editBuffer[i] = brush === 'raise' ? Math.max(0, Math.min(80, alt)) : 0;
+		}
+		sky.obstructions = editBuffer;
+		dirty = true;
+	}
+
+	async function saveEdit() {
+		const p = place();
+		try {
+			const r = await send(`/api/obstructions?lat=${p.lat}&lon=${p.lon}`, 'PUT', { alt: editBuffer });
+			obstructions = r.alt;
+			editMsg = '';
+			forgetHorizon();
+		} catch (e) {
+			editMsg = `Couldn't save: ${e}`;
+			return;
+		}
+		editing = false;
+		if (sky) sky.obstructions = obstructions;
+		dirty = true;
+	}
+
+	function cancelEdit() {
+		editing = false;
+		if (sky) sky.obstructions = obstructions;
+		dirty = true;
+	}
+
+	function clearEdit() {
+		editBuffer = new Array(720).fill(0);
+		if (sky) sky.obstructions = editBuffer;
+		dirty = true;
+	}
+
+	const profile = $derived.by(() => {
+		const t = skylineAlt;
+		const o = obstructions;
+		if (!t && !o) return null;
+		return Array.from({ length: 720 }, (_, i) => Math.max(t?.[i] ?? 0, o?.[i] ?? 0));
+	});
+	let skylineAlt: number[] | null = $state.raw(null);
+
+	// ------------------------------------------------------------ tonight's paths
+	const PATH_COLOURS: Record<string, string> = {
+		Moon: '#e9e6dc',
+		Venus: '#fff4d0',
+		Mars: '#ff9a6a',
+		Jupiter: '#f6e0bc',
+		Saturn: '#f2da92',
+		Mercury: '#cfc6b8'
+	};
+	let pathsFor = 0;
+	let pathsSel = '';
+
+	function hourLabel(t: number) {
+		return hm(t).slice(0, 2) + 'h';
+	}
+
+	function trace(item: { id: string; ra?: number; dec?: number }, start: number, end: number) {
+		const p = place();
+		const o = new A.Observer(p.lat, p.lon, p.elevation ?? 0);
+		const body = BODY[item.id];
+		if (!body) A.DefineStar(A.Body.Star3, item.ra! / 15, item.dec!, 1000);
+		const b = body ?? A.Body.Star3;
+		const pts: { alt: number; az: number; label?: string }[] = [];
+		for (let t = start; t <= end; t += 600_000) {
+			const at = A.MakeTime(new Date(t));
+			const e = A.Equator(b, at, o, true, true);
+			const h = A.Horizon(at, o, e.ra, e.dec, undefined);
+			const onHour = Math.abs((t % 3600_000) - 0) < 1 || t % 3600_000 === 0;
+			pts.push({ alt: h.altitude, az: h.azimuth, label: onHour ? hourLabel(t) : undefined });
+		}
+		return pts;
+	}
+
+	function computePaths(t: number) {
+		if (!sky) return;
+		const selKey = selected ? `${selected.kind}:${selected.id}` : '';
+		const bucket = Math.floor(t / 1800_000);
+		if (bucket === pathsFor && selKey === pathsSel) return;
+		pathsFor = bucket;
+		pathsSel = selKey;
+		// From 2 hours before to 10 hours after the current (simulated) time, on the hour grid
+		const start = Math.floor((t - 2 * 3600_000) / 600_000) * 600_000;
+		const end = start + 12 * 3600_000;
+		const out: import('$lib/sky/engine').SkyPath[] = [];
+		if (prefs.layers.paths) {
+			for (const name of ['Moon', 'Venus', 'Mars', 'Jupiter', 'Saturn', 'Mercury']) {
+				if (selected && selected.id === name.toLowerCase()) continue;
+				const pts = trace({ id: name.toLowerCase() }, start, end);
+				if (pts.some((x) => x.alt > 5)) out.push({ name, colour: PATH_COLOURS[name], pts });
+			}
+		}
+		if (selected && ['star', 'dso', 'planet', 'moon', 'sun'].includes(selected.kind) && (BODY[selected.id] || selected.ra !== undefined)) {
+			out.push({ name: selected.name, colour: '#e3a43a', selected: true, pts: trace({ id: selected.id, ra: selected.ra, dec: selected.dec }, start, end) });
+		}
+		sky.paths = out;
+	}
+
+	// When does the selected object clear the local horizon next?
+	function clearInfo(p: Picked): string | null {
+		if (!profile || !['star', 'dso', 'planet', 'moon', 'sun'].includes(p.kind)) return null;
+		const pl = place();
+		const o = new A.Observer(pl.lat, pl.lon, pl.elevation ?? 0);
+		const body = BODY[p.id];
+		if (!body) {
+			if (p.ra === undefined || p.dec === undefined) return null;
+			A.DefineStar(A.Body.Star4, p.ra / 15, p.dec, 1000);
+		}
+		const b = body ?? A.Body.Star4;
+		const isClear = (t: number) => {
+			const at = A.MakeTime(new Date(t));
+			const e = A.Equator(b, at, o, true, true);
+			const h = A.Horizon(at, o, e.ra, e.dec, 'normal');
+			return h.altitude > horizonAt(profile, h.azimuth) + 0.5;
+		};
+		const clearNow = isClear(now);
+		for (let k = 1; k <= 288; k++) {
+			const t = now + k * 300_000;
+			if (isClear(t) !== clearNow) return clearNow ? `Clear now, hidden from ${hm(t)}` : `Hidden now, clears at ${hm(t)}`;
+		}
+		return clearNow ? 'Clear of your horizon for the next 24 h' : 'Hidden by your horizon for the next 24 h';
+	}
 	let skylineKey = '';
 	async function loadSkyline() {
 		const p = place();
@@ -108,10 +266,18 @@
 		if (key === skylineKey) return;
 		skylineKey = key;
 		skylineInfo = 'Working out your skyline…';
+		api('/api/obstructions', { lat: p.lat, lon: p.lon })
+			.then((o) => {
+				obstructions = o.alt;
+				if (sky) sky.obstructions = o.alt;
+				dirty = true;
+			})
+			.catch(() => {});
 		try {
 			const r = await api('/api/horizon', {}, true);
 			if (r.data) {
 				if (sky) sky.skyline = r.data;
+				skylineAlt = r.data.alt;
 				const top = r.data.max_alt;
 				skylineInfo = `Skyline from elevation data within ${r.data.radius_km} km: highest point ${top.toFixed(1)}°, ${r.data.landmarks.length} landmarks.`;
 			} else {
@@ -164,6 +330,7 @@
 			sky.time = new Date(now);
 			sky.selected = selected;
 			sky.radiants = prefs.layers.radiants ? activeRadiants(now) : [];
+			computePaths(now);
 			sky.render();
 			sunAlt = sky.sunAlt;
 			limMag = sky.limitingMag();
@@ -196,6 +363,7 @@
 	function pdown(e: PointerEvent) {
 		canvas!.setPointerCapture(e.pointerId);
 		pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+		if (editing && pointers.size === 1) paintAt(e.clientX, e.clientY);
 		downAt = { x: e.clientX, y: e.clientY, t: performance.now() };
 		if (pointers.size === 2) {
 			const [a, b] = [...pointers.values()];
@@ -216,6 +384,10 @@
 		const dx = e.clientX - prev.x;
 		const dy = e.clientY - prev.y;
 		if (!dx && !dy) return;
+		if (editing && !e.shiftKey) {
+			paintAt(e.clientX, e.clientY);
+			return;
+		}
 		gyro = false;
 		follow = false;
 		const k = sky.view.fov / Math.min(sky.w, sky.h);
@@ -227,7 +399,7 @@
 		pointers.delete(e.pointerId);
 		if (pointers.size < 2) pinchDist = 0;
 		const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
-		if (moved < 6 && performance.now() - downAt.t < 500 && sky) {
+		if (!editing && moved < 6 && performance.now() - downAt.t < 500 && sky) {
 			const r = canvas!.getBoundingClientRect();
 			const hit = sky.pick(e.clientX - r.left, e.clientY - r.top);
 			select(hit);
@@ -456,6 +628,7 @@
 			dirty = true;
 		};
 		loadSats();
+		loadObserving();
 		api('/api/showers')
 			.then((r) => (showers = r.showers))
 			.catch(() => {});
@@ -532,6 +705,7 @@
 
 	function toggleLayer(k: keyof typeof prefs.layers) {
 		prefs.layers[k] = !prefs.layers[k];
+		pathsFor = 0;
 		savePrefs();
 	}
 
@@ -578,7 +752,14 @@
 		return null;
 	}
 
+	function listToggle() {
+		const s = selected as Picked | null;
+		if (!s) return;
+		toggleList({ id: s.id, name: s.name, kind: s.kind, ra: s.ra ?? null, dec: s.dec ?? null });
+	}
 	const info = $derived(selected ? rtsFor(selected) : null);
+	const clearText = $derived(selected ? clearInfo(selected) : null);
+	const canList = $derived(['star', 'dso', 'planet', 'moon', 'constellation'].includes((selected as Picked | null)?.kind ?? ''));
 	const objectHref = $derived.by(() => {
 		if (!selected) return null;
 		if (['sun', 'moon', 'planet', 'dso', 'star', 'constellation'].includes(selected.kind)) return `/objects/${encodeURIComponent(selected.id)}`;
@@ -716,7 +897,13 @@
 									<dd>{info.transit}</dd>
 								{/if}
 							</dl>
+							{#if clearText}<p class="clear">{clearText}</p>{/if}
 							<div class="actions">
+								{#if canList}
+									<button class="btn" class:primary={onList(selected.id)} onclick={listToggle} aria-pressed={onList(selected.id)} title="Observing list">
+										{onList(selected.id) ? '★ Listed' : '☆ Add to list'}
+									</button>
+								{/if}
 								<button class="btn" onclick={() => selected && centreOn(selected)}>Centre</button>
 								<button class="btn" class:primary={follow} onclick={() => (follow = !follow)}>{follow ? 'Following' : 'Follow'}</button>
 								{#if objectHref}<a class="btn" href={objectHref}>Details</a>{/if}
@@ -750,6 +937,7 @@
 						{/each}
 					</ul>
 					{#if skylineInfo}<p class="muted note">{skylineInfo}</p>{/if}
+					<button class="btn edit" onclick={startEdit}>{obstructions ? 'Edit trees and buildings' : 'Mark trees and buildings'}</button>
 					<h3>Satellite groups</h3>
 					<div class="groups">
 						{#each Object.entries(app.config?.all_satellite_groups ?? { stations: 'Space stations', visual: 'Brightest 100+' }) as [g, label]}
@@ -772,6 +960,20 @@
 			</div>
 		{/if}
 	</aside>
+
+	{#if editing}
+		<div class="editbar" role="toolbar" aria-label="Horizon editor">
+			<p>Drag along the horizon to draw trees and buildings. Hold Shift (or use two fingers to zoom) to move the view.</p>
+			<div class="seg">
+				<button class:on={brush === 'raise'} onclick={() => (brush = 'raise')}>Draw</button>
+				<button class:on={brush === 'erase'} onclick={() => (brush = 'erase')}>Erase</button>
+			</div>
+			<button class="btn" onclick={clearEdit}>Clear all</button>
+			<button class="btn" onclick={cancelEdit}>Cancel</button>
+			<button class="btn primary" onclick={saveEdit}>Save</button>
+			{#if editMsg}<span class="muted">{editMsg}</span>{/if}
+		</div>
+	{/if}
 
 	<div class="timeline">
 		<Timeline {now} />
@@ -977,14 +1179,16 @@
 	}
 	.actions {
 		display: flex;
+		flex-wrap: wrap;
 		gap: 8px;
 		margin-top: 16px;
 	}
 	.actions .btn {
 		text-decoration: none;
 		color: var(--ink);
-		flex: 1;
+		flex: 1 1 auto;
 		text-align: center;
+		white-space: nowrap;
 	}
 	.actions .btn.primary {
 		color: var(--paper);
@@ -1052,6 +1256,61 @@
 	}
 	.range input {
 		flex: 1;
+	}
+	.clear {
+		margin: 12px 0 0;
+		font-size: 0.88rem;
+		padding: 6px 10px;
+		border-radius: var(--r-s);
+		background: var(--surface-2);
+	}
+	.btn.edit {
+		margin-top: 10px;
+		width: 100%;
+	}
+	.editbar {
+		position: absolute;
+		left: 50%;
+		transform: translateX(-50%);
+		top: calc(84px + env(safe-area-inset-top));
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		align-items: center;
+		justify-content: center;
+		max-width: min(720px, calc(100% - 24px));
+		padding: 12px 14px;
+		background: var(--glass);
+		backdrop-filter: blur(14px);
+		-webkit-backdrop-filter: blur(14px);
+		border: 1px solid var(--star);
+		border-radius: var(--r-l);
+		box-shadow: var(--shadow);
+		color: var(--glass-ink);
+		z-index: 5;
+	}
+	.editbar p {
+		margin: 0;
+		flex-basis: 100%;
+		text-align: center;
+		font-size: 0.88rem;
+	}
+	.editbar .seg {
+		display: flex;
+		border: 1px solid var(--rule);
+		border-radius: 999px;
+		overflow: hidden;
+		background: var(--surface);
+	}
+	.editbar .seg button {
+		border: 0;
+		background: none;
+		padding: 6px 14px;
+		font-weight: 560;
+	}
+	.editbar .seg button.on {
+		background: var(--ink);
+		color: var(--paper);
 	}
 	.timeline {
 		position: absolute;

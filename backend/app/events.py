@@ -235,8 +235,15 @@ def find_events(lat: float, lon: float, elev: float, start_dt: datetime, days: i
                               radiant={"ra": sh["ra"], "dec": sh["dec"]}))
 
     events.sort(key=lambda e: e["time"])
+    body_of = {b.name.lower(): b for b in PLANETS}
     for i, e in enumerate(events):
         e["id"] = f"{e['type']}-{e['time'][:16]}-{i}"
+        t = to_time(datetime.fromisoformat(e["time"].replace("Z", "+00:00")))
+        sun = horizontal(ae.Body.Sun, t, obs)[0]
+        e["sun_alt"] = round(sun, 1)
+        e["dark"] = sun < -6
+        if e.get("body") in body_of and "alt" not in e:
+            e["alt"] = round(horizontal(body_of[e["body"]], t, obs)[0], 1)
     return events
 
 

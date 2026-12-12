@@ -13,6 +13,10 @@
 		visible?: boolean;
 		link?: string;
 		body?: string;
+		dark?: boolean;
+		separation?: number;
+		zhr?: number;
+		moon_illumination?: number;
 	}
 
 	let astro: Ev[] = $state([]);
@@ -39,6 +43,24 @@
 	let visibleOnly = $state(false);
 	let highlights = $state(true);
 	let horizon = $state(365);
+	// Search
+	let query = $state('');
+	let body = $state('');
+	let afterDark = $state(false);
+	let maxSep = $state(4);
+	let minZhr = $state(0);
+	let moonFree = $state(false);
+	let searchOpen = $state(false);
+	const BODIES = ['Moon', 'Mercury', 'Venus', 'Mars', 'Jupiter', 'Saturn', 'Uranus', 'Neptune'];
+	const activeSearch = $derived(!!query || !!body || afterDark || maxSep < 4 || minZhr > 0 || moonFree);
+	function resetSearch() {
+		query = '';
+		body = '';
+		afterDark = false;
+		maxSep = 4;
+		minZhr = 0;
+		moonFree = false;
+	}
 
 	function pushNote(n: string) {
 		if (!notes.includes(n)) notes = [...notes, n];
@@ -102,6 +124,11 @@
 			.filter((e) => e.time && on[e.type])
 			.filter((e) => !visibleOnly || e.visible !== false)
 			.filter((e) => !highlights || (e.importance >= 2 && e.visible !== false))
+			.filter((e) => !query || `${e.title} ${e.detail}`.toLowerCase().includes(query.toLowerCase()))
+			.filter((e) => !body || e.title.includes(body) || e.body === body.toLowerCase())
+			.filter((e) => !afterDark || e.dark === true)
+			.filter((e) => e.type !== 'conjunction' || e.separation === undefined || e.separation <= maxSep)
+			.filter((e) => e.type !== 'meteor' || ((e.zhr ?? 0) >= minZhr && (!moonFree || (e.moon_illumination ?? 1) <= 0.4)))
 			.filter((e) => Date.parse(e.time) >= Date.now() - 86400_000 && Date.parse(e.time) <= Date.now() + horizon * 86400_000)
 			.sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
 	);
@@ -177,6 +204,39 @@
 			<button class="chip" class:on={on[k]} onclick={() => (on[k] = !on[k])}><span class="dot" style:color={on[k] ? 'currentColor' : c.colour}></span>{c.label}</button>
 		{/each}
 	</div>
+	<div class="search">
+		<input type="search" placeholder="Search events: Perseids, eclipse, Jupiter…" bind:value={query} aria-label="Search events" />
+		<button class="btn" class:primary={searchOpen || activeSearch} onclick={() => (searchOpen = !searchOpen)} aria-expanded={searchOpen}>Refine{activeSearch ? ' (on)' : ''}</button>
+	</div>
+	{#if searchOpen}
+		<div class="panel refine">
+			<label>
+				Involving
+				<select bind:value={body}>
+					<option value="">Anything</option>
+					{#each BODIES as b}<option value={b}>{b}</option>{/each}
+				</select>
+			</label>
+			<label><input type="checkbox" bind:checked={afterDark} /> Happens after dark here</label>
+			<label>
+				Conjunctions closer than
+				<input type="range" min="0.25" max="4" step="0.25" bind:value={maxSep} />
+				<span class="num">{maxSep}°</span>
+			</label>
+			<label>
+				Meteor showers with at least
+				<select bind:value={minZhr}>
+					<option value={0}>any rate</option>
+					<option value={15}>15 an hour</option>
+					<option value={50}>50 an hour</option>
+					<option value={100}>100 an hour</option>
+				</select>
+			</label>
+			<label><input type="checkbox" bind:checked={moonFree} /> Meteor peaks with little moonlight</label>
+			{#if activeSearch}<button class="btn" onclick={resetSearch}>Clear search</button>{/if}
+		</div>
+	{/if}
+
 	<div class="filters">
 		<label><input type="checkbox" bind:checked={highlights} /> Highlights only</label>
 		<label><input type="checkbox" bind:checked={visibleOnly} /> Visible from here</label>
@@ -237,6 +297,39 @@
 		background: var(--star-soft);
 		border-radius: var(--r-m);
 		max-width: 360px;
+	}
+	.search {
+		display: flex;
+		gap: 8px;
+		margin-bottom: 12px;
+	}
+	.search input {
+		flex: 1;
+		border: 1px solid var(--rule);
+		background: var(--surface);
+		border-radius: var(--r-s);
+		padding: 9px 12px;
+		color: var(--ink);
+	}
+	.refine {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 10px 22px;
+		align-items: center;
+		margin-bottom: 12px;
+		font-size: 0.9rem;
+	}
+	.refine label {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.refine select {
+		border: 1px solid var(--rule);
+		background: var(--surface-2);
+		border-radius: var(--r-s);
+		padding: 4px 6px;
+		color: var(--ink);
 	}
 	.filters {
 		display: flex;

@@ -11,6 +11,7 @@
 		{ href: '/', label: 'Sky' },
 		{ href: '/tonight', label: 'Tonight' },
 		{ href: '/events', label: 'Events' },
+		{ href: '/observing', label: 'Observing' },
 		{ href: '/satellites', label: 'Satellites' },
 		{ href: '/space-weather', label: 'Space weather' },
 		{ href: '/spaceflight', label: 'Spaceflight' },
@@ -120,10 +121,10 @@
 </header>
 
 <nav class="tabs" aria-label="Sections">
-	{#each links.slice(0, 5) as l}
-		<a href={l.href} aria-current={page.url.pathname === l.href ? 'page' : undefined}>{l.label === 'Space weather' ? 'Sun' : l.label}</a>
+	{#each links.slice(0, 4) as l}
+		<a href={l.href} aria-current={page.url.pathname === l.href ? 'page' : undefined}>{l.label}</a>
 	{/each}
-	<a href="/more" aria-current={['/spaceflight', '/gallery', '/settings', '/more'].includes(page.url.pathname) ? 'page' : undefined}>More</a>
+	<a href="/more" aria-current={['/satellites', '/space-weather', '/spaceflight', '/gallery', '/settings', '/more'].includes(page.url.pathname) ? 'page' : undefined}>More</a>
 </nav>
 
 {@render children()}

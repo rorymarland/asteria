@@ -563,11 +563,61 @@ async def conditions(lat: float, lon: float) -> dict:
                         "precip": p.get("prec_type")})
         return out
 
+    async def ensemble():
+        now = time.time()
+        while _om_calls and now - _om_calls[0] > 86400:
+            _om_calls.pop(0)
+        if len(_om_calls) >= settings.open_meteo_daily_budget:
+            raise RuntimeError("Open-Meteo daily budget reached")
+        _om_calls.append(now)
+        d = await fetch.get_json("https://api.open-meteo.com/v1/forecast", params={
+            "latitude": lat, "longitude": lon, "forecast_days": 3, "timezone": "UTC",
+            "hourly": "cloud_cover,cloud_cover_low", "models": ",".join(m for m, _ in CLOUD_MODELS)})
+        return ensemble_rows(d)
+
     tasks = [fetch.safe(f"7timer:{key}", 3 * 3600, seven, "7timer")]
     if settings.open_meteo_enabled:
         tasks.append(fetch.safe(f"openmeteo:{key}", 3600, om, "openmeteo"))
+        tasks.append(fetch.safe(f"openmeteo-models:{key}", 3600, ensemble, "openmeteo"))
     res = await asyncio.gather(*tasks)
-    return {"astro": res[0], "hourly": res[1] if len(res) > 1 else fetch.unavailable("Open-Meteo disabled")}
+    off = fetch.unavailable("Open-Meteo disabled")
+    return {"astro": res[0], "hourly": res[1] if len(res) > 1 else off, "models": res[2] if len(res) > 2 else off}
+
+
+# Independent forecast models for the cloud-agreement view (Open-Meteo model identifiers)
+CLOUD_MODELS = [
+    ("ecmwf_ifs025", "ECMWF"),
+    ("ukmo_seamless", "Met Office"),
+    ("icon_seamless", "DWD ICON"),
+    ("gfs_seamless", "NOAA GFS"),
+    ("meteofrance_seamless", "Météo-France"),
+]
+
+
+def ensemble_rows(d: dict) -> dict:
+    """Per-hour cloud cover from each model, with mean and spread (max - min)."""
+    h = d.get("hourly", {})
+    times = h.get("time", [])
+    rows = []
+    for i, t in enumerate(times):
+        vals = {}
+        low = {}
+        for m, label in CLOUD_MODELS:
+            v = (h.get(f"cloud_cover_{m}") or [None] * len(times))[i]
+            lv = (h.get(f"cloud_cover_low_{m}") or [None] * len(times))[i]
+            if v is not None:
+                vals[label] = v
+            if lv is not None:
+                low[label] = lv
+        if not vals:
+            continue
+        xs = list(vals.values())
+        rows.append({"time": t + "Z", "models": vals, "mean": round(sum(xs) / len(xs), 1),
+                     "min": min(xs), "max": max(xs), "spread": max(xs) - min(xs),
+                     "low_mean": round(sum(low.values()) / len(low), 1) if low else None})
+    if not rows:
+        raise ValueError("no model data")
+    return {"models": [label for _, label in CLOUD_MODELS], "hours": rows}
 
 
 # ---------------------------------------------------------------- image proxy

@@ -65,6 +65,13 @@ export interface Skyline {
 	landmarks: Landmark[];
 }
 
+export interface SkyPath {
+	name: string;
+	colour: string;
+	selected?: boolean;
+	pts: { alt: number; az: number; label?: string }[];
+}
+
 export interface Radiant {
 	code: string;
 	name: string;
@@ -204,6 +211,9 @@ export class SkyRenderer {
 	satTrack: number[] | null = null;
 	radiants: Radiant[] = [];
 	skyline: Skyline | null = null;
+	/** User-painted obstructions (trees, buildings): altitude per 0.5° of azimuth. */
+	obstructions: number[] | null = null;
+	paths: SkyPath[] = [];
 	selected: Picked | null = null;
 	hits: Hit[] = [];
 	w = 0;
@@ -558,6 +568,95 @@ export class SkyRenderer {
 		ctx.strokeStyle = this.sunAlt > -6 ? 'rgba(40,50,40,0.55)' : 'rgba(170,190,170,0.35)';
 		ctx.lineWidth = 1;
 		ctx.stroke(edge);
+	}
+
+	// Trees and buildings painted by the user, drawn above the terrain with a dashed edge
+	drawObstructions() {
+		const ob = this.obstructions;
+		if (!ob || !this.layers.horizon) return;
+		const ctx = this.ctx;
+		const saved = this.refractionOn;
+		this.refractionOn = false;
+		const n = ob.length;
+		const step = 360 / n;
+		const base = (i: number) => (this.skyline && this.layers.terrain ? Math.max(0, this.skyline.alt[i % n] ?? 0) : 0);
+		const band = new Path2D();
+		const edge = new Path2D();
+		let i = 0;
+		while (i < n) {
+			if (ob[i] <= base(i) + 0.05) {
+				i++;
+				continue;
+			}
+			let j = i;
+			while (j + 1 < n && ob[j + 1] > base(j + 1) + 0.05) j++;
+			const top: number[][] = [];
+			let ok = true;
+			for (let k = i; k <= j + 1; k++) {
+				const p = this.projAltAz(k <= j ? ob[k] : base(k), k * step);
+				if (p[2] < -0.5) ok = false;
+				top.push([p[0], p[1]]);
+			}
+			if (ok) {
+				band.moveTo(top[0][0], top[0][1]);
+				edge.moveTo(top[0][0], top[0][1]);
+				for (const t of top.slice(1)) {
+					band.lineTo(t[0], t[1]);
+					edge.lineTo(t[0], t[1]);
+				}
+				for (let k = j + 1; k >= i; k--) {
+					const p = this.projAltAz(base(k) - 0.05, k * step);
+					band.lineTo(p[0], p[1]);
+				}
+				band.closePath();
+			}
+			i = j + 1;
+		}
+		this.refractionOn = saved;
+		ctx.fillStyle = this.layers.seeThrough ? 'rgba(70,90,60,0.35)' : this.groundStyle;
+		ctx.fill(band);
+		ctx.setLineDash([4, 3]);
+		ctx.strokeStyle = this.sunAlt > -6 ? 'rgba(30,40,30,0.6)' : 'rgba(190,210,180,0.55)';
+		ctx.stroke(edge);
+		ctx.setLineDash([]);
+	}
+
+	private drawPaths() {
+		const ctx = this.ctx;
+		for (const path of this.paths) {
+			ctx.beginPath();
+			let pen = false;
+			const ticks: { x: number; y: number; label: string }[] = [];
+			for (const pt of path.pts) {
+				if (this.cull && pt.alt < -1) {
+					pen = false;
+					continue;
+				}
+				const p = this.projAltAz(pt.alt, pt.az);
+				if (p[2] < -0.5) {
+					pen = false;
+					continue;
+				}
+				if (!pen) ctx.moveTo(p[0], p[1]);
+				else ctx.lineTo(p[0], p[1]);
+				pen = true;
+				if (pt.label && this.visible(p, 0)) ticks.push({ x: p[0], y: p[1], label: pt.label });
+			}
+			ctx.strokeStyle = path.colour;
+			ctx.globalAlpha = path.selected ? 0.85 : 0.5;
+			ctx.lineWidth = path.selected ? 1.8 : 1.2;
+			ctx.setLineDash(path.selected ? [] : [5, 5]);
+			ctx.stroke();
+			ctx.setLineDash([]);
+			ctx.globalAlpha = 1;
+			ctx.fillStyle = path.colour;
+			for (const t of ticks) {
+				ctx.beginPath();
+				ctx.arc(t.x, t.y, 2.4, 0, Math.PI * 2);
+				ctx.fill();
+				this.label(t.label, t.x + 5, t.y + 12, path.colour, '600 10px "Archivo Variable", sans-serif');
+			}
+		}
 	}
 
 	private drawLandmarks() {
@@ -1330,8 +1429,10 @@ export class SkyRenderer {
 		if (this.layers.radiants) this.drawRadiants();
 		if (this.layers.planets) this.drawBodies();
 		if (this.layers.satellites) this.drawSatellites();
+		if (this.paths.length) this.drawPaths();
 		if (this.layers.horizon && this.layers.atmosphere) this.drawGround();
 		else if (this.layers.horizon) this.drawTerrain();
+		this.drawObstructions();
 		if (this.layers.horizon) this.drawLandmarks();
 		this.drawSelection();
 		if (this.layers.horizon) this.drawHorizonLabels();
