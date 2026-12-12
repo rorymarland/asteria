@@ -48,11 +48,12 @@ _client: httpx.AsyncClient | None = None
 
 
 _SECRET = re.compile(r"(api_key|apikey|key|token)=[^&\s'\"]+", re.I)
+_SMTP2GO_KEY = re.compile(r"api-[A-Za-z0-9]{32}")
 
 
 def redact(text: str) -> str:
-    """Strip API keys and tokens from URLs before they reach logs or the UI."""
-    return _SECRET.sub(r"\1=REDACTED", text)
+    """Strip API keys and tokens from URLs and messages before they reach logs or the UI."""
+    return _SMTP2GO_KEY.sub("api-REDACTED", _SECRET.sub(r"\1=REDACTED", text))
 
 
 def register(key: str, name: str, url: str, category: str) -> None:

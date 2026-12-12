@@ -272,7 +272,7 @@ async def alerts_put(rules: dict):
 @app.post("/api/alerts/test")
 async def alerts_test():
     if not any(alerts.channels_configured().values()):
-        raise HTTPException(400, "No alert channel configured. Set NTFY_URL or SMTP settings in .env")
+        raise HTTPException(400, "No alert channel configured. Set NTFY_URL or SMTP2GO_API_KEY in .env")
     return await alerts.send(f"test:{time.time()}", "test", "Asteria test alert",
                              "If you can read this, alerts are working.", tags="white_check_mark", path="/settings")
 

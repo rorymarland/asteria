@@ -7,7 +7,8 @@ Rules (editable in Settings, stored in DATA_DIR/alerts.json):
   cme    – a coronal mass ejection is forecast to reach Earth
   events – a morning digest of today's highlight events
 
-Channels come from the environment: ntfy (NTFY_URL, optional NTFY_TOKEN) and SMTP email.
+Channels come from the environment: ntfy (NTFY_URL, optional NTFY_TOKEN) and email through
+the SMTP2GO HTTP API (SMTP2GO_API_KEY), so no mail password is stored anywhere.
 Every alert has a key, and a log of sent keys stops repeats.
 """
 from __future__ import annotations
@@ -16,11 +17,8 @@ import asyncio
 import json
 import logging
 import os
-import smtplib
-import ssl
 import time
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 from . import fetch
@@ -33,12 +31,10 @@ LOG_PATH = settings.data_dir / "alerts-log.json"
 
 NTFY_URL = os.environ.get("NTFY_URL", "").strip()
 NTFY_TOKEN = os.environ.get("NTFY_TOKEN", "").strip()
-SMTP_HOST = os.environ.get("SMTP_HOST", "").strip()
-SMTP_PORT = int(os.environ.get("SMTP_PORT", "587") or 587)
-SMTP_USER = os.environ.get("SMTP_USER", "").strip()
-SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
-SMTP_FROM = os.environ.get("SMTP_FROM", "").strip() or SMTP_USER
-EMAIL_TO = os.environ.get("ALERT_EMAIL_TO", "").strip()
+SMTP2GO_API_KEY = os.environ.get("SMTP2GO_API_KEY", "").strip()
+SMTP2GO_API_URL = os.environ.get("SMTP2GO_API_URL", "https://api.smtp2go.com/v3").strip().rstrip("/")
+EMAIL_FROM = os.environ.get("ALERT_EMAIL_FROM", "").strip()
+EMAIL_TO = [a.strip() for a in os.environ.get("ALERT_EMAIL_TO", "").split(",") if a.strip()]
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
 
 DEFAULT_RULES = {
@@ -57,7 +53,7 @@ CONF_RANK = {"single model": 1, "low": 0, "medium": 1, "high": 2}
 
 
 def channels_configured() -> dict:
-    return {"ntfy": bool(NTFY_URL), "email": bool(SMTP_HOST and EMAIL_TO and SMTP_FROM)}
+    return {"ntfy": bool(NTFY_URL), "email": bool(SMTP2GO_API_KEY and EMAIL_FROM and EMAIL_TO)}
 
 
 def load_rules() -> dict:
@@ -115,25 +111,22 @@ async def _ntfy(title: str, body: str, tags: str, priority: int, path: str) -> N
     r.raise_for_status()
 
 
-def _email(title: str, body: str, path: str) -> None:
-    msg = EmailMessage()
-    msg["Subject"] = f"Asteria: {title}"
-    msg["From"] = SMTP_FROM
-    msg["To"] = EMAIL_TO
+async def _email(title: str, body: str, path: str) -> None:
+    """Send through SMTP2GO's /email/send endpoint; the API key goes in a header."""
     link = f"\n\nOpen Asteria: {PUBLIC_URL}{path}" if PUBLIC_URL else ""
-    msg.set_content(body + link)
-    ctx = ssl.create_default_context()
-    if SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=20) as s:
-            if SMTP_USER:
-                s.login(SMTP_USER, SMTP_PASSWORD)
-            s.send_message(msg)
-    else:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20) as s:
-            s.starttls(context=ctx)
-            if SMTP_USER:
-                s.login(SMTP_USER, SMTP_PASSWORD)
-            s.send_message(msg)
+    r = await fetch.client().post(
+        f"{SMTP2GO_API_URL}/email/send",
+        headers={"X-Smtp2go-Api-Key": SMTP2GO_API_KEY, "Content-Type": "application/json", "Accept": "application/json"},
+        json={"sender": EMAIL_FROM, "to": EMAIL_TO, "subject": f"Asteria: {title}", "text_body": body + link},
+        timeout=20,
+    )
+    data = {}
+    try:
+        data = r.json().get("data", {})
+    except ValueError:
+        pass
+    if r.status_code >= 400 or not data.get("succeeded"):
+        raise RuntimeError(data.get("error") or data.get("failures") or f"HTTP {r.status_code}")
 
 
 async def send(key: str, kind: str, title: str, body: str, *, tags: str = "star", priority: int = 3,
@@ -150,10 +143,10 @@ async def send(key: str, kind: str, title: str, body: str, *, tags: str = "star"
             results["ntfy"] = fetch.redact(f"failed: {exc}")[:160]
     if conf["email"] and want.get("email", True):
         try:
-            await asyncio.to_thread(_email, title, body, path)
+            await _email(title, body, path)
             results["email"] = "sent"
         except Exception as exc:  # noqa: BLE001
-            results["email"] = f"failed: {type(exc).__name__}"[:160]
+            results["email"] = fetch.redact(f"failed: {exc}")[:160]
     ok = any(v == "sent" for v in results.values())
     entry = {"key": key, "kind": kind, "title": title, "body": body, "time": time.time(),
              "channels": results or {"none": "no channel configured"}, "ok": ok}

@@ -169,9 +169,9 @@
 			<div class="panel alerts">
 				<div class="chan">
 					<span class="chip" class:on={al.channels.ntfy}>ntfy {al.channels.ntfy ? 'connected' : 'not set up'}</span>
-					<span class="chip" class:on={al.channels.email}>Email {al.channels.email ? 'connected' : 'not set up'}</span>
+					<span class="chip" class:on={al.channels.email}>Email (SMTP2GO) {al.channels.email ? 'connected' : 'not set up'}</span>
 					{#if !al.channels.ntfy && !al.channels.email}
-						<p class="muted small">Add <code>NTFY_URL</code> (for example <code>https://ntfy.sh/your-secret-topic</code>, then subscribe to that topic in the ntfy iPhone app) or SMTP settings to <code>.env</code>, then redeploy. Set <code>PUBLIC_URL</code> too so tapping an alert opens Asteria.</p>
+						<p class="muted small">Add <code>NTFY_URL</code> (for example <code>https://ntfy.sh/your-secret-topic</code>, then subscribe to that topic in the ntfy iPhone app), or <code>SMTP2GO_API_KEY</code> with <code>ALERT_EMAIL_FROM</code> and <code>ALERT_EMAIL_TO</code>, to <code>.env</code>, then redeploy. Set <code>PUBLIC_URL</code> too so tapping an alert opens Asteria.</p>
 					{/if}
 				</div>
 				<div class="rules">

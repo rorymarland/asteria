@@ -236,3 +236,32 @@ def test_alert_check_sends_once(tmp_path, monkeypatch):
     assert "Excellent night" in titles and "ISS pass" in titles and "Aurora alert" in titles and "CME" in titles
     again = asyncio.run(alerts.check(*args))
     assert again == [], "nothing repeats"
+
+
+def test_smtp2go_email(monkeypatch):
+    """Email goes to SMTP2GO's API with the key in a header, never in the body."""
+    import asyncio
+    from app import alerts
+
+    captured = {}
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return {"data": {"succeeded": 1, "failed": 0}}
+
+    class Client:
+        async def post(self, url, headers=None, json=None, timeout=None):
+            captured.update(url=url, headers=headers, json=json)
+            return Resp()
+
+    monkeypatch.setattr(alerts, "SMTP2GO_API_KEY", "api-" + "A" * 32)
+    monkeypatch.setattr(alerts, "EMAIL_FROM", "Asteria <asteria@rors.uk>")
+    monkeypatch.setattr(alerts, "EMAIL_TO", ["rory@example.com"])
+    monkeypatch.setattr(alerts.fetch, "client", lambda: Client())
+    asyncio.run(alerts._email("Test", "Body", "/tonight"))
+    assert captured["url"].endswith("/v3/email/send")
+    assert captured["headers"]["X-Smtp2go-Api-Key"].startswith("api-")
+    assert "api_key" not in captured["json"] and captured["json"]["to"] == ["rory@example.com"]
+    assert alerts.fetch.redact("bad key api-" + "B" * 32) == "bad key api-REDACTED"

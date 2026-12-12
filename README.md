@@ -21,7 +21,7 @@ Everything is computed or fetched by the server on your NAS, so the browser only
 
 ### Alerts
 
-Asteria can push to your phone (ntfy) or email you (SMTP) when tonight's score passes your threshold with the models agreeing, when AuroraWatch UK reaches your chosen level, minutes before a bright ISS pass, when a CME is forecast to reach Earth, and with a morning digest of the day's highlights. Set `NTFY_URL` and/or the SMTP variables in `.env`, then choose rules in Settings. Each alert is sent once, with optional quiet hours.
+Asteria can push to your phone (ntfy) or email you (SMTP2GO API) when tonight's score passes your threshold with the models agreeing, when AuroraWatch UK reaches your chosen level, minutes before a bright ISS pass, when a CME is forecast to reach Earth, and with a morning digest of the day's highlights. Set `NTFY_URL` and/or `SMTP2GO_API_KEY` with `ALERT_EMAIL_FROM` and `ALERT_EMAIL_TO` in `.env`, then choose rules in Settings. Each alert is sent once, with optional quiet hours.
 
 Light theme by default, with a dark theme and a red night-vision mode for use outside. Night vision (press N, or the eye button on the sky) turns every pixel red-only: the sky is converted in the renderer, pages pass through a luminance-to-red colour matrix, and brightness is adjustable from 25% to 100%.
 
