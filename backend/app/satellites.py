@@ -1,11 +1,14 @@
 """Satellite element sets from CelesTrak and visible-pass prediction with Skyfield (SGP4)."""
 from __future__ import annotations
 
+import csv
+import io
 import math
 from datetime import datetime, timedelta, timezone
 
 import warnings
 
+import numpy as np
 from skyfield.api import EarthSatellite, Loader, wgs84
 
 from . import fetch
@@ -40,21 +43,43 @@ STD_MAG = {25544: -1.8, 48274: -0.8, 20580: 2.2, 43013: 4.2, 27386: 3.5, 25994: 
 
 for g, label in GROUPS.items():
     fetch.register(f"celestrak:{g}", f"CelesTrak GP – {label}",
-                   f"https://celestrak.org/NORAD/elements/gp.php?GROUP={g}&FORMAT=tle", "Satellites")
+                   f"https://celestrak.org/NORAD/elements/gp.php?GROUP={g}&FORMAT=csv", "Satellites")
 
 
-def parse_tle(text: str, group: str) -> list[dict]:
-    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+def parse_omm(text: str, group: str) -> list[dict]:
+    """CelesTrak's CSV form of the CCSDS Orbit Mean-Elements Message.
+
+    The classic TLE format has no room for the 6-digit catalogue numbers used since July 2026,
+    so anything newer is only published this way.
+    """
     out = []
-    i = 0
-    while i + 2 < len(lines):
-        name, l1, l2 = lines[i].strip(), lines[i + 1], lines[i + 2]
-        if l1.startswith("1 ") and l2.startswith("2 "):
-            out.append({"name": name, "norad": int(l1[2:7]), "l1": l1, "l2": l2, "group": group})
-            i += 3
-        else:
-            i += 1
+    for r in csv.DictReader(io.StringIO(text)):
+        try:
+            for k in ("MEAN_MOTION", "ECCENTRICITY", "INCLINATION", "BSTAR"):
+                float(r[k])
+            out.append({"name": r["OBJECT_NAME"].strip(), "norad": int(r["NORAD_CAT_ID"]), "group": group,
+                        "omm": {k: r[k] for k in OMM_FIELDS}})
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue
     return out
+
+
+OMM_FIELDS = ("OBJECT_NAME", "OBJECT_ID", "EPOCH", "MEAN_MOTION", "ECCENTRICITY", "INCLINATION", "RA_OF_ASC_NODE",
+              "ARG_OF_PERICENTER", "MEAN_ANOMALY", "EPHEMERIS_TYPE", "CLASSIFICATION_TYPE", "NORAD_CAT_ID",
+              "ELEMENT_SET_NO", "REV_AT_EPOCH", "BSTAR", "MEAN_MOTION_DOT", "MEAN_MOTION_DDOT")
+# What the browser needs to propagate: sent as a bare array, since Starlink alone is ~10,000 rows
+WIRE_FIELDS = ("EPOCH", "MEAN_MOTION", "ECCENTRICITY", "INCLINATION", "RA_OF_ASC_NODE", "ARG_OF_PERICENTER",
+               "MEAN_ANOMALY", "BSTAR", "MEAN_MOTION_DOT", "MEAN_MOTION_DDOT")
+
+
+def wire(s: dict) -> dict:
+    o = s["omm"]
+    return {"name": s["name"], "norad": s["norad"], "group": s["group"],
+            "el": [o["EPOCH"], *(float(o[k]) for k in WIRE_FIELDS[1:])]}
+
+
+def build(s: dict) -> EarthSatellite:
+    return EarthSatellite.from_omm(ts, s["omm"])
 
 
 async def tle_group(group: str) -> dict:
@@ -63,14 +88,14 @@ async def tle_group(group: str) -> dict:
 
     async def produce():
         text = await fetch.get_text("https://celestrak.org/NORAD/elements/gp.php",
-                                    params={"GROUP": group, "FORMAT": "tle"})
-        sats = parse_tle(text, group)
+                                    params={"GROUP": group, "FORMAT": "csv"})
+        sats = parse_omm(text, group)
         if not sats:
             raise ValueError("no element sets in response")
         return sats
 
     # CelesTrak asks clients not to re-download unchanged data more than every 2 hours
-    return await fetch.safe(f"tle:{group}", 6 * 3600, produce, f"celestrak:{group}")
+    return await fetch.safe(f"omm:{group}", 6 * 3600, produce, f"celestrak:{group}")
 
 
 def _magnitude(norad: int, rng_km: float, phase_angle: float) -> float | None:
@@ -83,6 +108,30 @@ def _magnitude(norad: int, rng_km: float, phase_angle: float) -> float | None:
     return round(std + 5 * math.log10(rng_km / 1000) - 2.5 * math.log10(f / (1 / math.pi)), 1)
 
 
+def visible_arc(sat: EarthSatellite, topos, rise, sets, sun_dir) -> dict | None:
+    """The part of a pass in sunlight: where a satellite fades in or out against Earth's shadow.
+
+    `sun_dir` is the geocentric unit vector to the Sun; it barely moves during a pass."""
+    n = max(2, int((sets - rise) * 8640) + 1)  # every 10 seconds
+    t = ts.tt_jd(np.linspace(rise.tt, sets.tt, n))
+    p = sat.at(t).position.km
+    along = sun_dir @ p
+    off_axis = np.linalg.norm(p - np.outer(sun_dir, along), axis=0)
+    lit = np.flatnonzero((along > 0) | (off_axis > 6378.137))
+    if len(lit) < 2:
+        return None
+    # the longest unbroken sunlit run
+    runs = np.split(lit, np.flatnonzero(np.diff(lit) > 1) + 1)
+    run = max(runs, key=len)
+    if len(run) < 2:
+        return None
+    alt, az, dist = (sat - topos).at(t).altaz()
+    pt = lambda i: {"time": t[int(i)].utc_iso(), "alt": round(float(alt.degrees[i]), 1), "az": round(float(az.degrees[i]), 1)}  # noqa: E731
+    top = run[int(np.argmax(alt.degrees[run]))]
+    return {"from": pt(run[0]), "until": pt(run[-1]), "top": pt(top), "top_t": t[int(top)],
+            "enters_shadow": bool(run[-1] < n - 1), "leaves_shadow": bool(run[0] > 0)}
+
+
 def compute_passes(sats: list[dict], lat: float, lon: float, elev: float, days: int,
                    min_alt: float, visible_only: bool = True) -> list[dict]:
     topos = wgs84.latlon(lat, lon, elevation_m=elev)
@@ -92,7 +141,7 @@ def compute_passes(sats: list[dict], lat: float, lon: float, elev: float, days: 
     out = []
     for s in sats:
         try:
-            sat = EarthSatellite(s["l1"], s["l2"], s["name"], ts)
+            sat = build(s)
         except Exception:  # noqa: BLE001
             continue
         # Skip stale element sets (> 30 days from epoch) which give junk predictions
@@ -110,24 +159,33 @@ def compute_passes(sats: list[dict], lat: float, lon: float, elev: float, days: 
             if k == 0:
                 cur = {"rise": point}
             elif k == 1 and cur:
-                cur["max"] = point
-                cur["range_km"] = round(float(dist.km))
-                sunlit = bool(sat.at(t).is_sunlit(eph))
-                sun_alt = observer.at(t).observe(SUN).apparent().altaz()[0].degrees
-                cur["sunlit"] = sunlit
-                cur["sun_alt"] = round(float(sun_alt), 1)
-                cur["visible"] = bool(sunlit and float(sun_alt) < -6)
-                # phase angle Sun–satellite–observer
-                sat_pos = (EARTH + sat).at(t)
-                to_sun = sat_pos.observe(SUN).position.km
-                to_obs = -diff.at(t).position.km
-                cosang = sum(a * b for a, b in zip(to_sun, to_obs)) / (
-                    math.dist((0, 0, 0), to_sun) * math.dist((0, 0, 0), to_obs))
-                cur["mag"] = _magnitude(s["norad"], float(dist.km), math.acos(max(-1, min(1, cosang))))
+                if "max" not in cur or point["alt"] > cur["max"]["alt"]:
+                    cur["max"] = point
+                    cur["_t"], cur["range_km"] = t, round(float(dist.km))
             elif k == 2 and "max" in cur:
+                tm = cur.pop("_t")
                 cur["set"] = point
-                cur["duration_s"] = int(round((t - ts.from_datetime(
-                    datetime.fromisoformat(cur["rise"]["time"].replace("Z", "+00:00")))) * 86400))
+                rise_t = ts.from_datetime(datetime.fromisoformat(cur["rise"]["time"].replace("Z", "+00:00")))
+                cur["duration_s"] = int(round((t - rise_t) * 86400))
+                sun_alt = float(observer.at(tm).observe(SUN).apparent().altaz()[0].degrees)
+                cur["sun_alt"] = round(sun_alt, 1)
+                arc = None
+                if sun_alt < -6:
+                    sun = EARTH.at(tm).observe(SUN).position.km
+                    arc = visible_arc(sat, topos, rise_t, t, sun / np.linalg.norm(sun))
+                cur["visible"] = cur["sunlit"] = arc is not None
+                cur["mag"] = None
+                if arc:
+                    top_t = arc.pop("top_t")
+                    cur["seen"] = arc
+                    pos = sat.at(top_t).position.km
+                    to_sun = EARTH.at(top_t).observe(SUN).position.km - pos
+                    to_obs = -(sat - topos).at(top_t).position.km
+                    rng = float(np.linalg.norm(to_obs))
+                    cosang = float(to_sun @ to_obs) / (float(np.linalg.norm(to_sun)) * rng)
+                    cur["mag"] = _magnitude(s["norad"], rng, math.acos(max(-1.0, min(1.0, cosang))))
+                else:
+                    cur["sunlit"] = bool(sat.at(tm).is_sunlit(eph))
                 if cur["visible"] or not visible_only:
                     out.append({"name": s["name"], "norad": s["norad"], "group": s["group"], **cur})
                 cur = {}
@@ -136,7 +194,7 @@ def compute_passes(sats: list[dict], lat: float, lon: float, elev: float, days: 
 
 
 def ground_track(sat: dict, minutes: int = 95, step: int = 1) -> list[list[float]]:
-    es = EarthSatellite(sat["l1"], sat["l2"], sat["name"], ts)
+    es = build(sat)
     now = datetime.now(timezone.utc)
     pts = []
     for m in range(-minutes // 2, minutes, step):

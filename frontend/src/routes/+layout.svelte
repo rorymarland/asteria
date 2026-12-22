@@ -12,6 +12,7 @@
 		{ href: '/tonight', label: 'Tonight' },
 		{ href: '/events', label: 'Events' },
 		{ href: '/observing', label: 'Observing' },
+		{ href: '/comets', label: 'Comets' },
 		{ href: '/satellites', label: 'Satellites' },
 		{ href: '/space-weather', label: 'Space weather' },
 		{ href: '/spaceflight', label: 'Spaceflight' },
@@ -111,7 +112,7 @@
 				<svg viewBox="0 0 24 24" width="15" height="15"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="currentColor" /></svg>
 			</button>
 			<button class:on={prefs.theme === 'red'} onclick={() => setTheme('red')} title="Night vision, red light only (N)" aria-label="Night vision red mode">
-				<svg viewBox="0 0 24 24" width="15" height="15"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" /><circle cx="12" cy="12" r="3.5" fill="#e0412f" /></svg>
+				<svg viewBox="0 0 24 24" width="15" height="15"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" /><circle cx="12" cy="12" r="3.5" fill="var(--nv-dot, #e0412f)" /></svg>
 			</button>
 		</div>
 		<a class="gear" href="/settings" aria-label="Settings and data sources">
@@ -124,7 +125,7 @@
 	{#each links.slice(0, 4) as l}
 		<a href={l.href} aria-current={page.url.pathname === l.href ? 'page' : undefined}>{l.label}</a>
 	{/each}
-	<a href="/more" aria-current={['/satellites', '/space-weather', '/spaceflight', '/gallery', '/settings', '/more'].includes(page.url.pathname) ? 'page' : undefined}>More</a>
+	<a href="/more" aria-current={['/comets', '/satellites', '/space-weather', '/spaceflight', '/gallery', '/settings', '/more'].includes(page.url.pathname) ? 'page' : undefined}>More</a>
 </nav>
 
 {@render children()}

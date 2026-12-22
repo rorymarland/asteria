@@ -1,6 +1,7 @@
 <main class="page">
 	<h1>More</h1>
 	<ul>
+		<li><a href="/comets"><strong>Comets</strong><span>Which ones are up, how bright, and what is on the way</span></a></li>
 		<li><a href="/satellites"><strong>Satellites</strong><span>Live map, passes over you, and who is in space</span></a></li>
 		<li><a href="/space-weather"><strong>Space weather</strong><span>Kp, solar wind, aurora chances, flares and CMEs</span></a></li>
 		<li><a href="/spaceflight"><strong>Spaceflight</strong><span>Launches, spacewalks, asteroid flybys and fireballs</span></a></li>

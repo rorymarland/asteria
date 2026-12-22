@@ -1,12 +1,17 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import * as A from 'astronomy-engine';
 	import { SkyRenderer, type Picked, type SatState, type Radiant } from '$lib/sky/engine';
 	import { loadCatalog, loadFullCatalog, offCatalog, starLabel, DSO_TYPES, type Catalog } from '$lib/sky/catalog';
-	import { prefs, savePrefs, clock, simNow, currentPlace, app, setSim, toggleNightVision } from '$lib/state.svelte';
+	import { prefs, savePrefs, clock, simNow, currentPlace, app, setSim, goLive, toggleNightVision } from '$lib/state.svelte';
 	import { api } from '$lib/api';
 	import { hm, dayLong, compass, raStr, decStr, km } from '$lib/format';
+	import Eyepiece from '$lib/components/Eyepiece.svelte';
+	import { loadComets, cometStore, type CometRow } from '$lib/sky/comets';
+	import { buildTour, type Stop } from '$lib/sky/tour';
+	import { SkyMusic } from '$lib/sky/music';
+	import { Pointer } from '$lib/sky/orient';
 	import Timeline from '$lib/components/Timeline.svelte';
 	import { send } from '$lib/api';
 	import { onList, toggleList, loadObserving, horizonAt, forgetHorizon, BODY } from '$lib/observing.svelte';
@@ -24,6 +29,7 @@
 	let query = $state('');
 	let satMeta: { name: string; norad: number; group: string }[] = [];
 	let sats: SatState[] = $state([]);
+	let satVersion = 0;
 	let satStatus = $state('');
 	let gyro = $state(false);
 	let sunAlt = $state(0);
@@ -36,6 +42,7 @@
 	let lastProp = 0;
 	let pending = false;
 	let pendingSat: number | null = null;
+	let pendingFov: number | undefined;
 
 	const LAYERS: [keyof typeof prefs.layers, string][] = [
 		['atmosphere', 'Daylight and twilight'],
@@ -51,6 +58,7 @@
 		['milkyWay', 'Milky Way'],
 		['dso', 'Deep-sky objects'],
 		['planets', 'Sun, Moon and planets'],
+		['comets', 'Comets'],
 		['satellites', 'Satellites'],
 		['satLabels', 'Satellite names'],
 		['radiants', 'Meteor radiants'],
@@ -71,6 +79,7 @@
 		sky.refractionOn = prefs.refraction;
 		sky.magBoost = prefs.magBoost;
 		sky.nightVision = prefs.theme === 'red' ? prefs.nightBrightness : 0;
+		pathsFor = 0; // the paths depend on where you are, not just the time
 		dirty = true;
 	}
 
@@ -229,7 +238,7 @@
 				if (pts.some((x) => x.alt > 5)) out.push({ name, colour: PATH_COLOURS[name], pts });
 			}
 		}
-		if (selected && ['star', 'dso', 'planet', 'moon', 'sun'].includes(selected.kind) && (BODY[selected.id] || selected.ra !== undefined)) {
+		if (selected && ['star', 'dso', 'planet', 'moon', 'sun', 'comet'].includes(selected.kind) && (BODY[selected.id] || selected.ra !== undefined)) {
 			out.push({ name: selected.name, colour: '#e3a43a', selected: true, pts: trace({ id: selected.id, ra: selected.ra, dec: selected.dec }, start, end) });
 		}
 		sky.paths = out;
@@ -237,7 +246,7 @@
 
 	// When does the selected object clear the local horizon next?
 	function clearInfo(p: Picked): string | null {
-		if (!profile || !['star', 'dso', 'planet', 'moon', 'sun'].includes(p.kind)) return null;
+		if (!profile || !['star', 'dso', 'planet', 'moon', 'sun', 'comet'].includes(p.kind)) return null;
 		const pl = place();
 		const o = new A.Observer(pl.lat, pl.lon, pl.elevation ?? 0);
 		const body = BODY[p.id];
@@ -296,7 +305,8 @@
 		try {
 			const r = await api('/api/satellites/tle', { groups: prefs.satGroups.join(',') });
 			satMeta = r.satellites.map((s: any) => ({ name: s.name, norad: s.norad, group: s.group }));
-			worker?.postMessage({ type: 'load', tles: r.satellites });
+			worker?.postMessage({ type: 'load', sats: r.satellites, version: ++satVersion });
+			pending = false;
 			const errors = Object.values(r.groups as Record<string, any>).filter((g) => g.error && !g.count);
 			satStatus = satMeta.length
 				? `${satMeta.length.toLocaleString('en-GB')} satellites tracked`
@@ -311,6 +321,7 @@
 
 	function loop() {
 		raf = requestAnimationFrame(loop);
+		if (music) sweep();
 		const t = simNow();
 		const moving = !clock.live && clock.rate !== 0 && clock.rate !== undefined;
 		const tick = Math.abs(t - now) >= (clock.live ? 1000 : 16);
@@ -336,7 +347,7 @@
 			limMag = sky.limitingMag();
 			fovDeg = sky.view.fov;
 			if (selected) refreshSelected();
-			dirty = moving;
+			dirty = moving || !!music;
 		}
 	}
 
@@ -355,12 +366,132 @@
 		}
 	}
 
+	// ------------------------------------------------------------ comets
+	let comets: CometRow[] = $state.raw([]);
+	let cometPlace = '';
+	async function fetchComets() {
+		const p = place();
+		const key = `${p.lat},${p.lon}`;
+		if (key === cometPlace) return;
+		cometPlace = key;
+		try {
+			comets = await loadComets();
+			if (sky) sky.comets = comets;
+			if (pendingComet) focusId(pendingComet);
+			dirty = true;
+		} catch {
+			cometPlace = '';
+		}
+	}
+	let pendingComet = '';
+
+	const cometPick = (c: CometRow): Picked => ({ kind: 'comet', id: c.id, name: c.name, alt: 0, az: 0, mag: c.mag, ra: c.ra, dec: c.dec, extra: { delta: c.delta, r: c.r } });
+
+	// ------------------------------------------------------------ eyepiece
+	let eyepiece = $state(false);
+	const canEyepiece = $derived(['star', 'dso', 'planet', 'moon', 'comet'].includes((selected as Picked | null)?.kind ?? ''));
+
+	// ------------------------------------------------------------ guided tour
+	let tour: Stop[] | null = $state.raw(null);
+	let tourAt = $state(0);
+	let tourMsg = $state('');
+
+	async function startTour() {
+		tourMsg = 'Planning tonight…';
+		try {
+			await loadFullCatalog();
+			const { stops } = await buildTour();
+			if (!stops.length) {
+				tourMsg = 'Nothing suitable clears your horizon in darkness tonight.';
+				setTimeout(() => (tourMsg = ''), 5000);
+				return;
+			}
+			tourMsg = '';
+			tour = stops;
+			goStop(0);
+		} catch {
+			tourMsg = "Couldn't plan the tour. Check the connection and try again.";
+			setTimeout(() => (tourMsg = ''), 5000);
+		}
+	}
+
+	function goStop(i: number) {
+		if (!tour) return;
+		tourAt = Math.max(0, Math.min(tour.length - 1, i));
+		const st = tour[tourAt];
+		// at the real time if the stop is about now, otherwise travel there and let the sky run on
+		if (Math.abs(st.time - Date.now()) < 15 * 60_000) goLive();
+		else setSim(st.time, 1);
+		now = simNow();
+		focusId(st.id, st.fov);
+		panelOpen = false;
+	}
+
+	function endTour() {
+		tour = null;
+		eyepiece = false;
+		select(null);
+		goLive();
+	}
+
+	// ------------------------------------------------------------ listen
+	let music: SkyMusic | null = $state.raw(null);
+	let sweepLast = 0;
+
+	function listen() {
+		if (music) {
+			const m = music;
+			music = null;
+			m.fade(0, 1.2);
+			setTimeout(() => (m.ctx as AudioContext).close(), 1500);
+			if (sky) sky.sweepAz = null;
+			dirty = true;
+			return;
+		}
+		const ctx = new AudioContext();
+		ctx.resume();
+		music = new SkyMusic(ctx);
+		music.fade(0.9, 4);
+		sweepLast = performance.now();
+		if (sky) sky.sweepAz = (sky.view.az - sky.view.fov / 2 + 360) % 360;
+		api('/api/spaceweather')
+			.then((w) => music?.weather(w.solar_wind?.speed ?? null, w.kp?.now ?? null))
+			.catch(() => {});
+	}
+
+	function sweep() {
+		if (!sky?.cat || !music || sky.sweepAz === null) return;
+		const real = performance.now();
+		const step = Math.min(0.25, (real - sweepLast) / 1000) * 6; // once round the horizon in a minute
+		sweepLast = real;
+		const from = sky.sweepAz;
+		const c = sky.cat;
+		const crossed = (az: number) => (az - from + 360) % 360 < step;
+		const pan = (az: number) => Math.sin(((az - sky!.view.az) * Math.PI) / 180);
+		for (let i = 0; i < c.starMag.length && c.starMag[i] < 3.7; i++) {
+			const e = sky.eqjToENU(c.starVec[i * 3], c.starVec[i * 3 + 1], c.starVec[i * 3 + 2]);
+			if (e[2] < 0.03) continue;
+			const az = ((Math.atan2(e[0], e[1]) * 180) / Math.PI + 360) % 360;
+			if (!crossed(az)) continue;
+			music.star((Math.asin(e[2]) * 180) / Math.PI, c.starMag[i], c.starBV[i], pan(az));
+			sky.pings.push({ ra: c.starRa[i], dec: c.starDec[i], colour: c.starBV[i] > 0.9 ? '#ffc98f' : c.starBV[i] < 0.1 ? '#b9ceff' : '#fff6df', t: real });
+		}
+		for (const b of sky.bodies) {
+			if (b.name === 'Sun' || b.alt < 2 || !crossed(b.az)) continue;
+			music.planet(b.name, pan(b.az));
+			sky.pings.push({ ra: b.ra, dec: b.dec, colour: '#ffd36b', t: real });
+		}
+		sky.sweepAz = (from + step) % 360;
+		dirty = true;
+	}
+
 	// ------------------------------------------------------------ interaction
 	const pointers = new Map<number, { x: number; y: number }>();
 	let downAt = { x: 0, y: 0, t: 0 };
 	let pinchDist = 0;
 
 	function pdown(e: PointerEvent) {
+		moveId++;
 		canvas!.setPointerCapture(e.pointerId);
 		pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 		if (editing && pointers.size === 1) paintAt(e.clientX, e.clientY);
@@ -407,7 +538,7 @@
 	}
 	function zoom(f: number) {
 		if (!sky) return;
-		sky.view.fov = Math.max(1, Math.min(200, sky.view.fov * f));
+		sky.view.fov = Math.max(0.15, Math.min(200, sky.view.fov * f));
 		dirty = true;
 	}
 	function wheel(e: WheelEvent) {
@@ -423,12 +554,18 @@
 		else if (e.key === 'ArrowDown') sky.view.alt = Math.max(-90, sky.view.alt - s);
 		else if (e.key === '+' || e.key === '=') zoom(0.85);
 		else if (e.key === '-') zoom(1.18);
-		else if (e.key === 'Escape') select(null);
+		else if (e.key === 'Escape') {
+			if (eyepiece) eyepiece = false;
+			else select(null);
+		}
 		else return;
 		dirty = true;
 	}
 
+	let moveId = 0;
+
 	function select(p: Picked | null) {
+		if (!p) eyepiece = false;
 		selected = p;
 		follow = false;
 		if (p) {
@@ -439,16 +576,22 @@
 		if (p?.kind === 'sat') propagate(simNow(), true);
 	}
 
-	function centreOn(p: Picked) {
+	function centreOn(p: Picked, fov?: number) {
 		if (!sky) return;
 		const loc = sky.locate(p);
 		if (!loc) return;
 		const from = { ...sky.view };
-		const to = { az: loc.az, alt: Math.max(prefs.layers.seeThrough ? -88 : -10, Math.min(88, loc.alt)), fov: Math.min(from.fov, p.kind === 'constellation' ? 50 : 40) };
+		const to = { az: loc.az, alt: loc.alt, fov: fov ?? Math.min(from.fov, p.kind === 'constellation' ? 50 : 40) };
+		// On a phone the tour card covers the lower half, so aim below the target to lift it clear
+		if (tour && sky.w < 700) to.alt -= to.fov * 0.36;
+		to.alt = Math.max(prefs.layers.seeThrough ? -88 : -14, Math.min(88, to.alt));
 		let dAz = ((to.az - from.az + 540) % 360) - 180;
 		const t0 = performance.now();
+		const turn = ++moveId;
+		const ms = fov ? 1300 : 600;
 		const anim = () => {
-			const k = Math.min(1, (performance.now() - t0) / 600);
+			if (turn !== moveId || !sky) return; // a newer move or a drag has taken over
+			const k = Math.min(1, (performance.now() - t0) / ms);
 			const e = 1 - Math.pow(1 - k, 3);
 			sky!.view.az = (from.az + dAz * e + 360) % 360;
 			sky!.view.alt = from.alt + (to.alt - from.alt) * e;
@@ -483,6 +626,9 @@
 					}
 				});
 		}
+		for (const c of comets)
+			if (c.name.toLowerCase().includes(q) || (q === 'comet' && out.length < 20))
+				out.push({ label: c.name, sub: `Comet, predicted mag ${c.mag.toFixed(1)}`, pick: () => cometPick(c) });
 		for (const c of cat.constellations)
 			if (c.name.toLowerCase().includes(q) && out.length < 30)
 				out.push({ label: c.name, sub: 'Constellation', pick: () => ({ kind: 'constellation', id: c.id, name: c.name, alt: 0, az: 0, ra: c.ra, dec: c.dec }) });
@@ -556,14 +702,21 @@
 				return;
 			}
 		}
+		pointer = new Pointer();
 		gyro = true;
 	}
+	let pointer = new Pointer();
+	let sawAbsolute = false;
 	function orient(e: DeviceOrientationEvent) {
-		if (!gyro || !sky || e.beta === null) return;
-		const heading = (e as any).webkitCompassHeading ?? (e.alpha !== null ? (360 - e.alpha) % 360 : null);
-		if (heading === null) return;
-		sky.view.az = heading;
-		sky.view.alt = Math.max(-90, Math.min(90, e.beta - 90));
+		if (!gyro || !sky) return;
+		// Android sends both events: only the "absolute" one knows where north is
+		const absolute = e.type === 'deviceorientationabsolute' || (e.absolute && e.alpha !== null);
+		if (absolute) sawAbsolute = true;
+		else if (sawAbsolute) return;
+		const v = pointer.update({ alpha: e.alpha, beta: e.beta, gamma: e.gamma, heading: (e as any).webkitCompassHeading ?? null, absolute });
+		if (!v) return;
+		sky.view.az = v.az;
+		sky.view.alt = v.alt;
 		dirty = true;
 	}
 
@@ -573,6 +726,7 @@
 		sky = new SkyRenderer(canvas!);
 		(window as any).__asteria = { sky };
 		sky.layers = prefs.layers;
+		sky.comets = cometStore.rows;
 		sync();
 		ro = new ResizeObserver(() => {
 			const r = wrap!.getBoundingClientRect();
@@ -603,6 +757,7 @@
 		worker = new Worker(new URL('$lib/sky/satworker.ts', import.meta.url), { type: 'module' });
 		worker.onmessage = (ev) => {
 			pending = false;
+			if (ev.data.version !== satVersion) return; // worked out for the previous list
 			const d: Float32Array = ev.data.data;
 			const list: SatState[] = [];
 			for (let i = 0; i < satMeta.length; i++) {
@@ -618,7 +773,8 @@
 					const p: Picked = { kind: 'sat', id: String(st.norad), name: st.name, alt: st.alt, az: st.az, extra: { range: st.range, lit: st.lit, lat: st.lat, lon: st.lon, height: st.height, group: st.group } };
 					if (sky) sky.sats = list;
 					select(p);
-					centreOn(p);
+					if (tour) panelOpen = false;
+					centreOn(p, pendingFov);
 				}
 			}
 			if (sky) {
@@ -634,10 +790,12 @@
 			.catch(() => {});
 		const satTimer = setInterval(loadSats, 3 * 3600_000);
 		window.addEventListener('deviceorientation', orient);
+		window.addEventListener('deviceorientationabsolute' as 'deviceorientation', orient);
 		raf = requestAnimationFrame(loop);
 		return () => {
 			clearInterval(satTimer);
 			window.removeEventListener('deviceorientation', orient);
+			window.removeEventListener('deviceorientationabsolute' as 'deviceorientation', orient);
 		};
 	});
 
@@ -646,11 +804,28 @@
 		dirty = true;
 	}
 
-	function focusId(id: string) {
+	function focusId(id: string, fov?: number) {
 		if (!cat || !sky) return;
+		if (id.startsWith('comet-')) {
+			const c = comets.find((x) => x.id === id);
+			if (!c) {
+				pendingComet = id;
+				return;
+			}
+			pendingComet = '';
+			sky.time = new Date(simNow());
+			sky.render();
+			const p = cometPick(c);
+			select(p);
+			centreOn(p, fov);
+			if (page.url.searchParams.has('eyepiece')) eyepiece = true;
+			return;
+		}
 		if (id.toLowerCase().startsWith('sat:')) {
 			pendingSat = Number(id.slice(4));
 			prefs.layers.satellites = true;
+			pendingFov = fov;
+			propagate(simNow(), true);
 			return;
 		}
 		sky.time = new Date(simNow());
@@ -670,7 +845,8 @@
 		}
 		if (p) {
 			select(p);
-			centreOn(p);
+			centreOn(p, fov);
+			if (page.url.searchParams.has('eyepiece') && !tour) eyepiece = true;
 		}
 	}
 
@@ -679,6 +855,8 @@
 		cancelAnimationFrame(raf);
 		ro?.disconnect();
 		worker?.terminate();
+		if (music) (music.ctx as AudioContext).close();
+		if (tour) goLive();
 	});
 
 	$effect(() => {
@@ -692,6 +870,7 @@
 		app.places.length;
 		sync();
 		loadSkyline();
+		fetchComets();
 	});
 
 	let groupsKey = $derived(prefs.satGroups.join(',') + prefs.layers.satellites);
@@ -757,12 +936,19 @@
 		if (!s) return;
 		toggleList({ id: s.id, name: s.name, kind: s.kind, ra: s.ra ?? null, dec: s.dec ?? null });
 	}
-	const info = $derived(selected ? rtsFor(selected) : null);
-	const clearText = $derived(selected ? clearInfo(selected) : null);
-	const canList = $derived(['star', 'dso', 'planet', 'moon', 'constellation'].includes((selected as Picked | null)?.kind ?? ''));
+	// Rise, set and clearance searches are heavy: redo them once a (simulated) minute, not every
+	// time the selected object's altitude ticks over
+	const infoKey = $derived(selected ? `${(selected as Picked).kind}:${(selected as Picked).id}:${Math.floor(now / 60_000)}:${prefs.placeId}` : '');
+	const info = $derived.by(() => (infoKey ? untrack(() => rtsFor(selected!)) : null));
+	const clearText = $derived.by(() => {
+		profile;
+		return infoKey ? untrack(() => clearInfo(selected!)) : null;
+	});
+	const canList = $derived(['star', 'dso', 'planet', 'moon', 'constellation', 'comet'].includes((selected as Picked | null)?.kind ?? ''));
 	const objectHref = $derived.by(() => {
 		if (!selected) return null;
 		if (['sun', 'moon', 'planet', 'dso', 'star', 'constellation'].includes(selected.kind)) return `/objects/${encodeURIComponent(selected.id)}`;
+		if (selected.kind === 'comet') return `/comets#${selected.id}`;
 		if (selected.kind === 'sat') return `/satellites?norad=${selected.id}`;
 		return null;
 	});
@@ -793,14 +979,20 @@
 			{/if}
 		</div>
 		{#if satStatus && !sats.length}<p class="warn">{satStatus}</p>{/if}
+		{#if !tour && !editing}
+			<div class="play">
+				<button onclick={startTour} disabled={tourMsg === 'Planning tonight…'}>{tourMsg || "Tour tonight's sky"}</button>
+				<button onclick={listen} class:on={!!music} aria-pressed={!!music} title="Every bright star rings as the line sweeps past it. Use headphones.">{music ? 'Stop listening' : 'Listen to the sky'}</button>
+			</div>
+		{/if}
 	</div>
 
 	<div class="fov">
 		<button onclick={() => zoom(0.7)} aria-label="Zoom in">+</button>
-		<span>{Math.round(fovDeg)}</span>
+		<span>{fovDeg < 10 ? fovDeg.toFixed(1) : Math.round(fovDeg)}</span>
 		<button onclick={() => zoom(1.4)} aria-label="Zoom out">−</button>
 		<button class="nv" class:on={prefs.theme === 'red'} onclick={toggleNightVision} title="Night vision: red light only (N)" aria-label="Toggle night vision red mode" aria-pressed={prefs.theme === 'red'}>
-			<svg viewBox="0 0 24 24" width="16" height="16"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.8" /><circle cx="12" cy="12" r="3" fill="#e0412f" /></svg>
+			<svg viewBox="0 0 24 24" width="16" height="16"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.8" /><circle cx="12" cy="12" r="3" fill="var(--nv-dot, #e0412f)" /></svg>
 		</button>
 		<button class="g" class:on={gyro} onclick={toggleGyro} title="Point your phone at the sky" aria-label="Use device orientation">
 			<svg viewBox="0 0 24 24" width="16" height="16"><path d="M12 2l3 7-3-1.5L9 9z" fill="currentColor" /><circle cx="12" cy="14" r="7" fill="none" stroke="currentColor" stroke-width="1.8" /></svg>
@@ -834,6 +1026,8 @@
 													? 'Meteor shower radiant'
 													: selected.kind === 'landmark'
 														? `Landmark (${(selected.extra as any)?.kind ?? ''})`
+													: selected.kind === 'comet'
+														? 'Comet'
 													: selected.kind === 'sun'
 														? 'Our star'
 														: selected.kind === 'moon'
@@ -849,7 +1043,7 @@
 									<dd>{selected.az.toFixed(1)}° {compass(selected.az)}</dd>
 								{/if}
 								{#if selected.mag !== undefined && selected.mag !== null}
-									<dt>Magnitude</dt>
+									<dt>{selected.kind === 'comet' ? 'Predicted magnitude' : 'Magnitude'}</dt>
 									<dd>{selected.mag.toFixed(1)}</dd>
 								{/if}
 								{#if selected.ra !== undefined && selected.dec !== undefined}
@@ -863,6 +1057,12 @@
 									<dd>{(((selected.extra?.illumination as number) ?? 0) * 100).toFixed(0)}%</dd>
 									<dt>Distance</dt>
 									<dd>{km(((selected.extra?.distance_au as number) ?? 0) * 149597870.7)}</dd>
+								{/if}
+								{#if selected.kind === 'comet'}
+									<dt>From Earth</dt>
+									<dd>{(selected.extra?.delta as number)?.toFixed(2)} AU</dd>
+									<dt>From the Sun</dt>
+									<dd>{(selected.extra?.r as number)?.toFixed(2)} AU</dd>
 								{/if}
 								{#if selected.kind === 'sat'}
 									<dt>Height</dt>
@@ -904,6 +1104,7 @@
 										{onList(selected.id) ? '★ Listed' : '☆ Add to list'}
 									</button>
 								{/if}
+								{#if canEyepiece}<button class="btn" onclick={() => (eyepiece = true)}>Eyepiece</button>{/if}
 								<button class="btn" onclick={() => selected && centreOn(selected)}>Centre</button>
 								<button class="btn" class:primary={follow} onclick={() => (follow = !follow)}>{follow ? 'Following' : 'Follow'}</button>
 								{#if objectHref}<a class="btn" href={objectHref}>Details</a>{/if}
@@ -923,7 +1124,7 @@
 					</ul>
 					{#if query.length < 2}
 						<div class="quick">
-							{#each ['Moon', 'Jupiter', 'Saturn', 'Mars', 'Venus', 'M31', 'M42', 'M45', 'Polaris', 'ISS'] as q}
+							{#each ['Moon', 'Jupiter', 'Saturn', 'Mars', 'Venus', 'M31', 'M42', 'M45', 'Polaris', 'ISS', 'Comet'] as q}
 								<button class="chip" onclick={() => (query = q)}>{q}</button>
 							{/each}
 						</div>
@@ -973,6 +1174,28 @@
 			<button class="btn primary" onclick={saveEdit}>Save</button>
 			{#if editMsg}<span class="muted">{editMsg}</span>{/if}
 		</div>
+	{/if}
+
+	{#if eyepiece && selected}
+		{#key selected.id}<Eyepiece target={selected} onclose={() => (eyepiece = false)} />{/key}
+	{/if}
+
+	{#if tour && !eyepiece}
+		{@const st = tour[tourAt]}
+		<section class="tour" aria-label="Guided tour" aria-live="polite">
+			<div class="thead">
+				<h2>{st.name}</h2>
+				<button class="tx" onclick={endTour} aria-label="End the tour">×</button>
+			</div>
+			<p class="twhere">{hm(st.time)}, {st.where}</p>
+			<p>{st.text}</p>
+			<div class="tnav">
+				<button class="btn" onclick={() => goStop(tourAt - 1)} disabled={tourAt === 0}>Back</button>
+				<span class="muted">{tourAt + 1} of {tour.length}</span>
+				{#if st.optics}<button class="btn" onclick={() => (eyepiece = true)}>Eyepiece</button>{/if}
+				<button class="btn primary" onclick={() => (tour && tourAt < tour.length - 1 ? goStop(tourAt + 1) : endTour())}>{tourAt < tour.length - 1 ? 'Next' : 'Finish'}</button>
+			</div>
+		</section>
 	{/if}
 
 	<div class="timeline">
@@ -1059,6 +1282,88 @@
 		margin: 10px 0 0;
 		font-size: 0.85rem;
 		color: #ffd9a0;
+	}
+	.play {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+		margin-top: 14px;
+		pointer-events: auto;
+	}
+	.play button {
+		border: 1px solid rgba(255, 255, 255, 0.28);
+		background: rgba(10, 16, 36, 0.62);
+		color: #f3f5ff;
+		border-radius: 999px;
+		padding: 8px 15px;
+		font-weight: 600;
+		font-size: 0.9rem;
+		backdrop-filter: blur(6px);
+		-webkit-backdrop-filter: blur(6px);
+	}
+	.play button:hover {
+		border-color: var(--star);
+	}
+	.play button.on {
+		background: var(--star);
+		color: #1b2340;
+		border-color: var(--star);
+	}
+	:global([data-theme='red']) .play button {
+		background: var(--surface);
+		border-color: var(--rule);
+		color: var(--ink);
+	}
+	.tour {
+		position: absolute;
+		left: 90px;
+		bottom: 158px;
+		width: min(400px, calc(100% - 110px));
+		padding: 16px 18px;
+		background: var(--glass);
+		backdrop-filter: blur(16px);
+		-webkit-backdrop-filter: blur(16px);
+		border: 1px solid var(--rule);
+		border-radius: var(--r-l);
+		box-shadow: var(--shadow);
+		color: var(--glass-ink);
+		z-index: 4;
+	}
+	.tour h2 {
+		margin: 0;
+		font-size: 1.3rem;
+		flex: 1;
+	}
+	.tour p {
+		margin: 6px 0 0;
+		line-height: 1.5;
+		font-size: 0.95rem;
+	}
+	.tour .twhere {
+		font-weight: 600;
+		margin-top: 2px;
+	}
+	.thead,
+	.tnav {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+	.tnav {
+		margin-top: 14px;
+	}
+	.tnav .muted {
+		flex: 1;
+		font-size: 0.86rem;
+	}
+	.tx {
+		border: 0;
+		background: var(--surface);
+		border-radius: 50%;
+		width: 32px;
+		height: 32px;
+		font-size: 1.25rem;
+		line-height: 1;
 	}
 	.fov {
 		position: absolute;
@@ -1338,6 +1643,19 @@
 			left: 8px;
 			right: 8px;
 			bottom: 64px;
+		}
+		.tour {
+			left: 8px;
+			right: 8px;
+			width: auto;
+			bottom: 196px;
+		}
+		.play {
+			margin-top: 10px;
+		}
+		.play button {
+			padding: 7px 12px;
+			font-size: 0.84rem;
 		}
 		.fov {
 			left: auto;

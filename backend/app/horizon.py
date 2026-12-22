@@ -22,6 +22,7 @@ from .config import settings
 
 TILE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 OVERPASS = "https://overpass-api.de/api/interpreter"
+OVERPASS_MIRRORS = (OVERPASS, "https://overpass.private.coffee/api/interpreter")
 ZOOM = 11
 RADIUS_M = 50_000
 EARTH_R = 6_371_000.0
@@ -162,8 +163,16 @@ async def landmarks_raw(lat: float, lon: float) -> list[dict]:
   nwr["tourism"="viewpoint"]["name"](around:10000,{lat},{lon});
 );
 out center tags;"""
-    r = await fetch.client().post(OVERPASS, data={"data": q}, timeout=60)
-    r.raise_for_status()
+    last: Exception | None = None
+    for url in OVERPASS_MIRRORS:
+        try:
+            r = await fetch.client().post(url, data={"data": q}, timeout=60)
+            r.raise_for_status()
+            break
+        except Exception as exc:  # noqa: BLE001 - the public servers are often busy
+            last = exc
+    else:
+        raise last  # type: ignore[misc]
     out = []
     for e in r.json().get("elements", []):
         t = e.get("tags", {})
@@ -220,6 +229,12 @@ async def horizon(lat: float, lon: float, elevation: float, compute) -> dict:
     """`compute(fn, *args)` runs CPU work off the event loop (the API's process pool)."""
     key = f"horizon:{lat:.3f},{lon:.3f},{elevation:.0f}"
 
+    # A skyline saved while Overpass was down has no landmarks. Try again after an hour rather
+    # than keeping the gap for the full 30 days.
+    old = fetch.peek(key)
+    missing = old is not None and not old.value.get("landmarks") and not old.value.get("landmarks_ok")
+    ttl = 3600 if missing else 30 * 86400
+
     async def produce():
         dem = await load_dem(lat, lon)
         st = fetch.sources.get("terrain")
@@ -230,10 +245,11 @@ async def horizon(lat: float, lon: float, elevation: float, compute) -> dict:
         try:
             raw, _, _ = await fetch.cached(f"overpass:{lat:.3f},{lon:.3f}", 30 * 86400,
                                            lambda: landmarks_raw(lat, lon), "overpass")
+            found = True
         except Exception:  # noqa: BLE001 - landmarks are optional
-            raw = []
+            raw, found = [], False
         lms = await compute(place_landmarks, raw, dem, prof, lat, lon)
-        return {**prof, "landmarks": lms, "radius_km": RADIUS_M / 1000, "dem_zoom": dem["zoom"],
+        return {**prof, "landmarks": lms, "landmarks_ok": found, "radius_km": RADIUS_M / 1000, "dem_zoom": dem["zoom"],
                 "tiles": dem["tiles"]}
 
-    return await fetch.safe(key, 30 * 86400, produce, "terrain")
+    return await fetch.safe(key, ttl, produce, "terrain")

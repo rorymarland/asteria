@@ -14,10 +14,10 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import alerts, astro, events, feeds, fetch, horizon, locations, observing, satellites, score
+from . import alerts, astro, comets, events, feeds, fetch, horizon, locations, observing, satellites, score
 from .config import settings
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("asteria")
@@ -56,12 +56,14 @@ async def warm_loop() -> None:
             jobs = [feeds.space_weather(), feeds.aurora(H.home_lat, H.home_lon)]
             if tick % 6 == 0:  # every 30 minutes
                 jobs += [feeds.conditions(H.home_lat, H.home_lon), feeds.launches(), feeds.donki()]
+            if tick % 288 == 0:  # daily
+                fetch.prune()
             if tick % 36 == 0:  # every 3 hours
                 jobs += [feeds.people_in_space(), feeds.close_approaches(), feeds.fireballs(), feeds.apod(),
-                         feeds.epic(), feeds.spaceflight_events()]
+                         feeds.epic(), feeds.spaceflight_events(), comets.elements()]
                 jobs += [satellites.tle_group(g) for g in H.satellite_groups]
             await asyncio.gather(*jobs, return_exceptions=True)
-            if tick == 0:
+            if tick % 12 == 0:  # cached for 30 days; the hourly look only retries missing landmarks
                 await horizon_api(None, None, None)
             if tick % 6 == 0:
                 await passes(None, None, None, None, "stations,visual", False)
@@ -318,6 +320,7 @@ async def obstructions_put(body: dict, lat: float | None = None, lon: float | No
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     _tonight_cache.clear()
+    _comet_cache.clear()
     return {"alt": alt, "az_step": 0.5}
 
 
@@ -360,7 +363,7 @@ async def tle(groups: str = "stations,visual"):
         for s in r["data"] or []:
             if s["norad"] not in seen:
                 seen.add(s["norad"])
-                out.append(s)
+                out.append(satellites.wire(s))
     return {"satellites": out, "groups": meta}
 
 
@@ -382,7 +385,7 @@ async def passes(lat: float | None = None, lon: float | None = None, elev: float
     async def produce():
         return await in_process(satellites.compute_passes, sats, la, lo, el, d, H.pass_min_altitude, not all)
 
-    key = f"passes:{loc_key(la, lo)}:{groups}:{d}:{all}"
+    key = f"passes2:{loc_key(la, lo)}:{groups}:{d}:{all}"
     v, f, s = await fetch.cached(key, 1800, produce, persist=True)
     now = datetime.now(timezone.utc).isoformat()
     return {"passes": [p for p in v if p.get("set", {}).get("time", "9") >= now[:19]], "computed": f}
@@ -426,6 +429,25 @@ async def launches():
 async def neo():
     c, f = await asyncio.gather(feeds.close_approaches(), feeds.fireballs())
     return {"close_approaches": c, "fireballs": f}
+
+
+_comet_cache: dict[str, tuple[float, list]] = {}
+
+
+@app.get("/api/comets")
+async def comets_api(lat: float | None = None, lon: float | None = None, elev: float | None = None):
+    la, lo, el = loc_args(lat, lon, elev)
+    els = await comets.elements()
+    if not els["data"]:
+        return {"comets": [], "error": els.get("error"), "fetched": None}
+    key = f"{loc_key(la, lo)}:{els['fetched']}"
+    hit = _comet_cache.get(key)
+    if not hit or time.time() - hit[0] > 1800:
+        rows = await in_process(comets.visible, els["data"], la, lo, el, local_horizon(la, lo, el))
+        if len(_comet_cache) > 16:
+            _comet_cache.clear()
+        hit = _comet_cache[key] = (time.time(), rows)
+    return {"comets": hit[1], "fetched": els["fetched"], "stale": els["stale"]}
 
 
 @app.get("/api/people")

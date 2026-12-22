@@ -5,6 +5,7 @@
 	import Chart, { type Series, type Band } from '$lib/components/Chart.svelte';
 	import MoonDisc from '$lib/components/MoonDisc.svelte';
 	import { DSO_TYPES } from '$lib/sky/catalog';
+	import { loadComets, type CometRow } from '$lib/sky/comets';
 	import ScoreCard from '$lib/components/ScoreCard.svelte';
 	import { observing, loadObserving, loadHorizon, combined, placementTonight, type Placement } from '$lib/observing.svelte';
 
@@ -29,6 +30,7 @@
 		}
 		api('/api/conditions', {}, true).then((r) => (cond = r)).catch(() => {});
 		api('/api/score', { bortle: currentPlace().bortle ?? undefined }, true).then((r) => (score = r)).catch(() => {});
+		loadComets().then((r) => (comets = r)).catch(() => {});
 		loadObserving();
 		loadHorizon().then((h) => (profile = combined(h)));
 		api('/api/aurora', {}, true).then((r) => (aurora = r)).catch(() => {});
@@ -158,6 +160,10 @@
 			b = t(night.sunrise);
 		return passes.passes.filter((p: any) => t(p.rise.time) >= a && t(p.rise.time) <= b);
 	});
+	// Stations always, then only passes that go right overhead: there can be 200 a night
+	let allPasses = $state(false);
+	const topPasses = $derived(allPasses ? tonightPasses : tonightPasses.filter((p: any) => p.norad === 25544 || p.norad === 48274 || (p.seen?.top ?? p.max).alt >= 75).slice(0, 12));
+	let comets: CometRow[] = $state([]);
 
 	const awColour: Record<string, string> = { green: 'var(--good)', yellow: '#d9b400', amber: 'var(--warn)', red: 'var(--bad)' };
 	const awText: Record<string, string> = {
@@ -341,18 +347,19 @@
 
 		<section class="section">
 			<h2>Satellite passes you can see</h2>
+			{#if tonightPasses.length > topPasses.length || allPasses}<p class="muted sub">{allPasses ? `All ${tonightPasses.length} passes.` : `Space stations and overhead passes, ${topPasses.length} of ${tonightPasses.length}.`} <button class="link" onclick={() => (allPasses = !allPasses)}>{allPasses ? 'Show the best' : 'Show all'}</button></p>{/if}
 			{#if tonightPasses.length}
 				<div class="panel flush">
 					<table class="data">
 						<thead><tr><th>Satellite</th><th>Starts</th><th>Highest</th><th>Ends</th><th>Brightness</th></tr></thead>
 						<tbody>
-							{#each tonightPasses as p}
+							{#each topPasses as p}
 								<tr>
 									<td><strong>{p.name}</strong></td>
-									<td>{hm(p.rise.time)} in the {compass(p.rise.az)}</td>
-									<td>{hm(p.max.time)} at {p.max.alt}° {compass(p.max.az)}</td>
-									<td>{hm(p.set.time)} in the {compass(p.set.az)}</td>
-									<td>{p.mag !== null ? `mag ${p.mag}` : '—'}</td>
+									<td>{hm((p.seen?.from ?? p.rise).time)} in the {compass((p.seen?.from ?? p.rise).az)}</td>
+									<td>{hm((p.seen?.top ?? p.max).time)} at {Math.round((p.seen?.top ?? p.max).alt)}° {compass((p.seen?.top ?? p.max).az)}</td>
+									<td>{p.seen?.enters_shadow ? `${hm(p.seen.until.time)}, fades into shadow` : `${hm(p.set.time)} in the ${compass(p.set.az)}`}</td>
+									<td>{p.mag !== null ? `mag ${p.mag.toFixed(1)}` : '—'}</td>
 								</tr>
 							{/each}
 						</tbody>
@@ -362,6 +369,28 @@
 				<p class="empty">{passes?.error ? 'Pass predictions need satellite orbits from CelesTrak, which could not be reached yet.' : passes ? 'No sunlit passes of space stations or the brightest satellites tonight.' : 'Working out passes…'}</p>
 			{/if}
 		</section>
+
+		{#if comets.length}
+			<section class="section">
+				<h2>Comets</h2>
+				<div class="panel flush">
+					<table class="data">
+						<thead><tr><th>Comet</th><th>Predicted magnitude</th><th>In</th><th>Best tonight</th><th></th></tr></thead>
+						<tbody>
+							{#each comets.slice(0, 5) as c}
+								<tr class:dim={!c.best_time}>
+									<td><a href="/comets#{c.id}"><strong>{c.name}</strong></a></td>
+									<td>{c.mag.toFixed(1)}, {c.trend}</td>
+									<td>{c.constellation}</td>
+									<td>{c.best_time ? `${hm(c.best_time)}, ${c.best_alt?.toFixed(0)}° ${compass(c.best_az ?? 0)}` : 'Not up in darkness'}</td>
+									<td><a href="/?focus={c.id}">Show</a></td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			</section>
+		{/if}
 
 		<section class="section">
 			<h2>Deep-sky picks</h2>
@@ -385,6 +414,13 @@
 <style>
 	.date {
 		color: var(--muted) !important;
+	}
+	.link {
+		border: 0;
+		background: none;
+		padding: 0;
+		color: var(--accent);
+		text-decoration: underline;
 	}
 	.scorewrap {
 		margin-bottom: 22px;

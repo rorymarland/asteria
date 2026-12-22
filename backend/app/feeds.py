@@ -4,6 +4,7 @@ observing conditions, Wikipedia summaries and live solar/aurora imagery.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import re
 import time
@@ -61,6 +62,11 @@ def num(v: Any) -> float | None:
         return None if math.isnan(f) else f
     except (TypeError, ValueError):
         return None
+
+
+def first(r: dict, *keys: str) -> Any:
+    """First key that is present; a plain `or` would throw away a genuine Kp of 0."""
+    return next((r[k] for k in keys if r.get(k) is not None), None)
 
 
 def iso_tag(v: str) -> str:
@@ -136,14 +142,14 @@ async def space_weather() -> dict:
         _swpc("swpc:cycle", "/json/solar-cycle/observed-solar-cycle-indices.json", 86400),
     )
 
-    kp_series = [{"time": iso_tag(r.get("time_tag")), "kp": num(r.get("Kp") or r.get("kp"))}
+    kp_series = [{"time": iso_tag(r.get("time_tag")), "kp": num(first(r, "Kp", "kp"))}
                  for r in rows(kp["data"])]
     kp_now = None
     k1 = rows(kp1m["data"])
     if k1:
         last = k1[-1]
-        kp_now = num(last.get("estimated_kp") or last.get("kp_index"))
-    forecast = [{"time": iso_tag(r.get("time_tag")), "kp": num(r.get("kp") or r.get("Kp")),
+        kp_now = num(first(last, "estimated_kp", "kp_index"))
+    forecast = [{"time": iso_tag(r.get("time_tag")), "kp": num(first(r, "kp", "Kp")),
                  "observed": r.get("observed"), "scale": r.get("noaa_scale")}
                 for r in rows(kpf["data"])]
 
@@ -645,7 +651,9 @@ async def image(key: str, url: str | None = None, ttl: float = 900) -> tuple[byt
         if key not in IMAGES:
             return None
         url = IMAGES[key][0]
-    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", key)[:80]
+    # The hash matters: long remote URLs share their first 80 characters, so a plain cut-off
+    # name made different launch photos overwrite each other
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "_", key)[:60] + "-" + hashlib.sha1(key.encode()).hexdigest()[:12]
     path = IMG_DIR / safe
     lock = _img_locks.setdefault(key, asyncio.Lock())
     async with lock:

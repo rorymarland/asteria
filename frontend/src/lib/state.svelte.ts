@@ -33,6 +33,18 @@ export interface Layers {
 	bearings: boolean;
 	seeThrough: boolean;
 	paths: boolean;
+	comets: boolean;
+}
+
+export interface Scope {
+	kind: 'binoculars' | 'telescope';
+	/** Binocular power, or the telescope's focal length in mm. */
+	power: number;
+	aperture: number;
+	eyepiece: number;
+	/** Apparent field of the eyepiece, degrees. */
+	afov: number;
+	flip: 'none' | 'mirror' | 'rotate';
 }
 
 export interface Prefs {
@@ -44,6 +56,7 @@ export interface Prefs {
 	refraction: boolean;
 	nightBrightness: number;
 	lastDayTheme: 'light' | 'dark';
+	scope: Scope;
 }
 
 const DEFAULT: Prefs = {
@@ -68,19 +81,21 @@ const DEFAULT: Prefs = {
 		landmarks: true,
 		bearings: true,
 		seeThrough: false,
-		paths: true
+		paths: true,
+		comets: true
 	},
 	satGroups: ['stations', 'visual'],
 	magBoost: 0,
 	refraction: true,
 	nightBrightness: 0.7,
-	lastDayTheme: 'light'
+	lastDayTheme: 'light',
+	scope: { kind: 'binoculars', power: 10, aperture: 50, eyepiece: 25, afov: 65, flip: 'none' }
 };
 
 function load(): Prefs {
 	try {
 		const raw = JSON.parse(localStorage.getItem('asteria:prefs') || '{}');
-		return { ...DEFAULT, ...raw, layers: { ...DEFAULT.layers, ...(raw.layers || {}) } };
+		return { ...DEFAULT, ...raw, layers: { ...DEFAULT.layers, ...(raw.layers || {}) }, scope: { ...DEFAULT.scope, ...(raw.scope || {}) } };
 	} catch {
 		return structuredClone(DEFAULT);
 	}

@@ -2,6 +2,7 @@
 import * as A from 'astronomy-engine';
 import { api, send } from './api';
 import { currentPlace } from './state.svelte';
+import { cometStore } from './sky/comets';
 
 export interface ListItem {
 	id: string;
@@ -100,6 +101,8 @@ export interface Placement {
 export function placementTonight(item: { id: string; ra?: number | null; dec?: number | null }, profile?: number[] | null, from = Date.now()): Placement | null {
 	const p = currentPlace();
 	const o = new A.Observer(p.lat, p.lon, p.elevation ?? 0);
+	const comet = item.id.startsWith('comet-') ? cometStore.rows.find((c) => c.id === item.id) : null;
+	if (comet) item = { id: item.id, ra: comet.ra, dec: comet.dec }; // comets move: use today's place, not where it was when listed
 	const body = BODY[item.id.toLowerCase()];
 	if (!body && (item.ra === null || item.ra === undefined || item.dec === null || item.dec === undefined)) return null;
 	if (!body) A.DefineStar(A.Body.Star2, item.ra! / 15, item.dec!, 1000);

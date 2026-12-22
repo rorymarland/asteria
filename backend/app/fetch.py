@@ -102,6 +102,25 @@ def _save_disk(key: str, e: Entry) -> None:
         log.warning("cache write failed for %s: %s", key, exc)
 
 
+def prune(days: float = 45) -> int:
+    """Delete cached files nothing has refreshed for `days`; keys contain dates, so they pile up."""
+    cutoff = time.time() - days * 86400
+    n = 0
+    for folder in (CACHE_DIR, settings.data_dir / "images"):
+        if not folder.is_dir():
+            continue
+        for f in folder.iterdir():
+            try:
+                if f.is_file() and f.stat().st_mtime < cutoff:
+                    f.unlink()
+                    n += 1
+            except OSError:
+                continue
+    for key in [k for k, e in _mem.items() if e.fetched < cutoff]:
+        _mem.pop(key, None)
+    return n
+
+
 def peek(key: str) -> Entry | None:
     e = _mem.get(key)
     if e is None:

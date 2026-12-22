@@ -92,17 +92,32 @@ def read_log() -> list[dict]:
 
 def _write_log(entries: list[dict]) -> None:
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    LOG_PATH.write_text(json.dumps(entries[-200:], indent=1))
+    LOG_PATH.write_text(json.dumps(_keep(entries), indent=1))
 
 
 def already_sent(key: str) -> bool:
-    return any(e.get("key") == key and e.get("ok") for e in read_log())
+    """True if this alert went out, or if it keeps failing and should wait before another go."""
+    mine = [e for e in read_log() if e.get("key") == key]
+    if any(e.get("ok") for e in mine):
+        return True
+    if not mine:
+        return False
+    wait = min(3600, 120 * 2 ** len(mine))  # 4 min, 8, 16 ... an hour
+    return time.time() - mine[-1].get("time", 0) < wait
+
+
+def _keep(entries: list[dict]) -> list[dict]:
+    """Newest 200, but never drop a delivered alert from the last 3 days: that would resend it."""
+    recent = time.time() - 3 * 86400
+    old = [e for e in entries[:-200] if e.get("ok") and e.get("time", 0) > recent]
+    return old + entries[-200:]
 
 
 # ------------------------------------------------------------------ delivery
 
 async def _ntfy(title: str, body: str, tags: str, priority: int, path: str) -> None:
-    headers = {"Title": title.encode("utf-8").decode("latin-1", "ignore"), "Tags": tags, "Priority": str(priority)}
+    # bytes, because httpx refuses non-ASCII header strings (Météo, °, –)
+    headers = {"Title": title.encode("utf-8"), "Tags": tags, "Priority": str(priority)}
     if NTFY_TOKEN:
         headers["Authorization"] = f"Bearer {NTFY_TOKEN}"
     if PUBLIC_URL:
@@ -220,7 +235,11 @@ async def check(get_place, get_scores, get_passes, get_aurora, get_donki, get_ev
     if r.get("enabled"):
         try:
             aw = await get_aurora(place)
-            status = ((aw.get("aurorawatch") or {}).get("data") or {}).get("status")
+            feed = aw.get("aurorawatch") or {}
+            status = (feed.get("data") or {}).get("status")
+            # An old reading kept alive by the cache is not news
+            if feed.get("fetched") and time.time() - feed["fetched"] > 3600:
+                status = None
             if status in LEVELS and LEVELS.index(status) >= LEVELS.index(r.get("level", "amber")):
                 block = local.strftime("%Y-%m-%d") + f"-{local.hour // 6}"
                 key = f"aurora:{status}:{block}"
@@ -245,7 +264,8 @@ async def check(get_place, get_scores, get_passes, get_aurora, get_donki, get_ev
                     continue
                 if p.get("mag") is not None and p["mag"] > r.get("max_mag", -1.0):
                     continue
-                start = datetime.fromisoformat(p["rise"]["time"].replace("Z", "+00:00"))
+                seen = p.get("seen") or {"from": p["rise"], "until": p.get("set"), "top": p["max"]}
+                start = datetime.fromisoformat(seen["from"]["time"].replace("Z", "+00:00"))
                 if not (now <= start <= now + lead):
                     continue
                 key = f"pass:{p['norad']}:{p['rise']['time'][:16]}"
@@ -253,8 +273,10 @@ async def check(get_place, get_scores, get_passes, get_aurora, get_donki, get_ev
                     continue
                 name = "ISS" if p["norad"] == 25544 else p["name"]
                 mins = max(1, round((start - now).total_seconds() / 60))
-                body = (f"Starts {fmt_local(p['rise']['time'], zone)} in the {compass(p['rise']['az'])}, highest "
-                        f"{p['max']['alt']}° in the {compass(p['max']['az'])} at {fmt_local(p['max']['time'], zone)}"
+                body = (f"{'Appears from shadow' if seen.get('leaves_shadow') else 'Starts'} "
+                        f"{fmt_local(seen['from']['time'], zone)} in the {compass(seen['from']['az'])}, highest "
+                        f"{seen['top']['alt']:.0f}° in the {compass(seen['top']['az'])} at {fmt_local(seen['top']['time'], zone)}"
+                        + (f", fades into shadow {fmt_local(seen['until']['time'], zone)}" if seen.get("enters_shadow") else "")
                         + (f", magnitude {p['mag']}" if p.get("mag") is not None else "") + ".")
                 sent.append(await send(key, "iss", f"{name} pass in {mins} min", body, tags="satellite", priority=4,
                                        path="/satellites", rules=rules))

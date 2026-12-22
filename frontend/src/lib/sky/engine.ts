@@ -6,6 +6,8 @@
 import * as A from 'astronomy-engine';
 import { D2R, radecToVec, starLabel, type Catalog, type Dso } from './catalog';
 import type { Layers } from '$lib/state.svelte';
+import { cometState, shortName, type CometEl, type CometState } from './comets';
+import { drawMoonDisc, drawPlanetDisc, galilean, sunAngle, type DiscBody } from './discs';
 
 export interface View {
 	az: number;
@@ -20,7 +22,7 @@ export interface Observer {
 	bortle?: number | null;
 }
 
-export type Kind = 'star' | 'planet' | 'sun' | 'moon' | 'dso' | 'sat' | 'radiant' | 'constellation' | 'landmark';
+export type Kind = 'star' | 'planet' | 'sun' | 'moon' | 'dso' | 'sat' | 'radiant' | 'constellation' | 'landmark' | 'comet';
 
 export interface Picked {
 	kind: Kind;
@@ -214,6 +216,14 @@ export class SkyRenderer {
 	/** User-painted obstructions (trees, buildings): altitude per 0.5° of azimuth. */
 	obstructions: number[] | null = null;
 	paths: SkyPath[] = [];
+	comets: CometEl[] = [];
+	cometNow: { el: CometEl; st: CometState; enu: [number, number, number] }[] = [];
+	/** Eyepiece mode: objects drawn at true scale with no map symbols; fixes the faintest star shown. */
+	eyepiece: { limit: number } | null = null;
+	/** Azimuth of the "listen" sweep line, or null when silent. */
+	sweepAz: number | null = null;
+	/** Stars and planets just played, to flash on the sky: position, colour and start time. */
+	pings: { ra: number; dec: number; colour: string; t: number }[] = [];
 	selected: Picked | null = null;
 	hits: Hit[] = [];
 	w = 0;
@@ -233,7 +243,7 @@ export class SkyRenderer {
 	sunAlt = -30;
 	sunAz = 0;
 	private sunENU: [number, number, number] = [0, 0, -1];
-	bodies: { name: string; body: A.Body; enu: [number, number, number]; alt: number; az: number; mag: number; ra: number; dec: number; dist: number; illum: number }[] = [];
+	bodies: { name: string; body: A.Body; enu: [number, number, number]; alt: number; az: number; mag: number; ra: number; dec: number; dist: number; illum: number; vec: [number, number, number] }[] = [];
 
 	constructor(canvas: HTMLCanvasElement) {
 		this.canvas = canvas;
@@ -291,13 +301,31 @@ export class SkyRenderer {
 				mag = ill.mag;
 				illum = ill.phase_fraction;
 			}
-			this.bodies.push({ name: b, body: b, enu, alt: altd, az: azd, mag, ra: eq.ra * 15, dec: eq.dec, dist: eq.dist, illum });
+			this.bodies.push({ name: b, body: b, enu, alt: altd, az: azd, mag, ra: eq.ra * 15, dec: eq.dec, dist: eq.dist, illum, vec: [eq.vec.x, eq.vec.y, eq.vec.z] });
 		}
+		this.astro = t;
+		if (this.comets.length && this.layers.comets) {
+			const earth = A.HelioVector(A.Body.Earth, t);
+			this.cometNow = this.comets.map((el) => {
+				const st = cometState(el, t, earth);
+				return { el, st, enu: this.eqjToENU(...st.vec) };
+			});
+		} else this.cometNow = [];
 		const sun = this.bodies[0];
 		this.sunAlt = sun.alt;
 		this.sunAz = sun.az;
 		this.sunENU = sun.enu;
 	}
+
+	private astro: A.AstroTime = A.MakeTime(new Date());
+
+	/** Screen position of a J2000 vector of any length (used for close-up geometry). */
+	projEqj = (v: [number, number, number]) => {
+		const l = Math.hypot(v[0], v[1], v[2]);
+		const e = this.eqjToENU(v[0] / l, v[1] / l, v[2] / l);
+		const p = this.projENU(e[0], e[1], e[2]);
+		return { x: p[0], y: p[1] };
+	};
 
 	eqjToENU(x: number, y: number, z: number): [number, number, number] {
 		const m = this.m;
@@ -359,6 +387,7 @@ export class SkyRenderer {
 	// ---------------------------------------------------------------- sky brightness model
 
 	limitingMag(): number {
+		if (this.eyepiece) return this.eyepiece.limit;
 		const base = 6.2 - Math.max(0, ((this.obs.bortle ?? 4) - 3) * 0.35) + this.magBoost;
 		let lim: number;
 		if (!this.layers.atmosphere) lim = base;
@@ -418,7 +447,7 @@ export class SkyRenderer {
 	private drawSky() {
 		const ctx = this.ctx;
 		if (!this.layers.atmosphere) {
-			ctx.fillStyle = '#050914';
+			ctx.fillStyle = this.eyepiece ? '#04060d' : '#050914';
 			ctx.fillRect(0, 0, this.w, this.h);
 			if (this.layers.horizon) this.drawGroundFlat();
 			return;
@@ -640,7 +669,7 @@ export class SkyRenderer {
 				if (!pen) ctx.moveTo(p[0], p[1]);
 				else ctx.lineTo(p[0], p[1]);
 				pen = true;
-				if (pt.label && this.visible(p, 0)) ticks.push({ x: p[0], y: p[1], label: pt.label });
+				if (pt.label && (path.selected || this.view.fov < 45 || parseInt(pt.label) % 3 === 0) && this.visible(p, 0)) ticks.push({ x: p[0], y: p[1], label: pt.label });
 			}
 			ctx.strokeStyle = path.colour;
 			ctx.globalAlpha = path.selected ? 0.85 : 0.5;
@@ -1030,15 +1059,20 @@ export class SkyRenderer {
 		const showAll = this.view.fov < 30;
 		for (const d of this.cat.dsos) {
 			const isM = /^M\d+$/.test(d.id);
+			if (d.type === 'dn' && (this.eyepiece || this.view.fov > 12)) continue; // dark clouds: named ones only, close up
 			if (!isM && !showAll) continue;
 			const mag = typeof d.mag === 'number' ? d.mag : parseFloat(String(d.mag)) || 9;
-			if (!isM && (mag > lim + 1.5 || (!d.name && mag > 7.5))) continue;
+			if (!isM && !this.eyepiece && (mag > lim + 1.5 || (!d.name && mag > 7.5))) continue;
 			const v = radecToVec(d.ra, d.dec);
 			const e = this.eqjToENU(v[0], v[1], v[2]);
 			if (this.cull && e[2] < -0.01) continue;
 			const p = this.projENU(e[0], e[1], e[2]);
 			if (!this.visible(p)) continue;
 			const sizePx = Math.max(4, ((dimMax(d.dim) / 60) * D2R * this.scale) / 2);
+			if (this.eyepiece) {
+				this.drawDsoGlow(d, p[0], p[1], mag);
+				continue;
+			}
 			const s = Math.min(sizePx, 60);
 			const fade = clamp((lim + 3.5 - mag) / 3, 0.35, 1);
 			ctx.strokeStyle = `rgba(150,220,190,${0.7 * fade})`;
@@ -1085,11 +1119,125 @@ export class SkyRenderer {
 		}
 	}
 
+	// Eyepiece view: a soft glow at the object's true apparent size. It shows scale and
+	// brightness, not photographic detail. Open clusters are left to their real stars.
+	private drawDsoGlow(d: Dso, x: number, y: number, mag: number) {
+		if (d.type === 'oc' || d.type === 'ast' || d.type === 'pos' || mag > (this.eyepiece?.limit ?? 9) + 1) return;
+		const ctx = this.ctx;
+		const px = (arcmin: number) => ((arcmin / 60) * D2R * this.scale) / 2;
+		const dims = String(d.dim || '').split('x').map(parseFloat).filter((n) => !isNaN(n));
+		const a = Math.max(3, px(dims[0] || 3));
+		const b = Math.max(2, px(dims[1] || dims[0] || 3));
+		const area = Math.max(1, (dims[0] || 3) * (dims[1] || dims[0] || 3));
+		// mean surface brightness (mag per square arcminute) sets how strong the glow looks
+		const sb = mag + 2.5 * Math.log10(area);
+		const k = clamp((15.5 - sb) / 5, 0.08, 0.75);
+		const col = d.type === 'pn' ? '150,235,225' : ['en', 'bn', 'sfr', 'snr'].includes(d.type) ? '170,215,205' : '226,226,238';
+		const core = d.type === 'gc' ? 0.5 : d.type === 'pn' ? 0.9 : 0.25;
+		ctx.save();
+		ctx.translate(x, y);
+		ctx.rotate(-0.5);
+		ctx.scale(1, b / a);
+		const g = ctx.createRadialGradient(0, 0, 0, 0, 0, a);
+		g.addColorStop(0, `rgba(${col},${Math.min(1, k + 0.2)})`);
+		g.addColorStop(core * 0.6, `rgba(${col},${k * 0.75})`);
+		g.addColorStop(1, `rgba(${col},0)`);
+		ctx.fillStyle = g;
+		ctx.beginPath();
+		ctx.arc(0, 0, a, 0, Math.PI * 2);
+		ctx.fill();
+		ctx.restore();
+	}
+
+	private drawComets(lim: number) {
+		const ctx = this.ctx;
+		for (const { el, st, enu } of this.cometNow) {
+			if (this.cull && enu[2] < -0.01) continue;
+			const chosen = this.selected?.id === el.id;
+			if (!chosen && !this.eyepiece && this.view.fov > 90 && st.mag > 13) continue;
+			const p = this.projENU(enu[0], enu[1], enu[2]);
+			if (!this.visible(p)) continue;
+			const x = p[0],
+				y = p[1];
+			// The tail points away from the Sun; its drawn length is a symbol, not a measurement
+			const v = st.vec;
+			const tip = this.projEqj([v[0] + st.tail[0] * 0.01, v[1] + st.tail[1] * 0.01, v[2] + st.tail[2] * 0.01]);
+			const ang = Math.atan2(tip.y - y, tip.x - x);
+			const size = clamp(9 - (st.mag - 6) * 0.7, 4, 14);
+			const len = size * clamp(4.2 / Math.max(st.r, 0.4), 1.4, 5);
+			ctx.save();
+			ctx.translate(x, y);
+			ctx.rotate(ang);
+			const g = ctx.createLinearGradient(0, 0, len, 0);
+			g.addColorStop(0, 'rgba(150,240,215,0.75)');
+			g.addColorStop(1, 'rgba(150,240,215,0)');
+			ctx.fillStyle = g;
+			ctx.beginPath();
+			ctx.moveTo(0, -size * 0.28);
+			ctx.lineTo(len, -size * 0.55);
+			ctx.lineTo(len, size * 0.55);
+			ctx.lineTo(0, size * 0.28);
+			ctx.fill();
+			const c = ctx.createRadialGradient(0, 0, 0, 0, 0, size * 0.7);
+			c.addColorStop(0, 'rgba(225,255,245,0.95)');
+			c.addColorStop(1, 'rgba(150,240,215,0)');
+			ctx.fillStyle = c;
+			ctx.beginPath();
+			ctx.arc(0, 0, size * 0.7, 0, Math.PI * 2);
+			ctx.fill();
+			ctx.restore();
+			if (this.eyepiece) continue;
+			if (st.mag < lim + 7 || chosen || this.view.fov < 60)
+				this.label(shortName(el.name), x + 8, y - 7, 'rgba(160,240,218,0.95)', '600 11px "Archivo Variable", sans-serif', chosen);
+			this.hits.push({
+				x,
+				y,
+				r: 12,
+				pri: 3.5,
+				obj: { kind: 'comet', id: el.id, name: el.name, alt: Math.asin(enu[2]) * R2D, az: (Math.atan2(enu[0], enu[1]) * R2D + 360) % 360, mag: st.mag, ra: st.ra, dec: st.dec, extra: { delta: st.delta, r: st.r } }
+			});
+		}
+	}
+
+	// The "listen" sweep: a faint curtain along one azimuth, with rings where notes just sounded
+	private drawSweep() {
+		const ctx = this.ctx;
+		if (this.sweepAz !== null) {
+			for (let k = 0; k < 6; k++) {
+				ctx.beginPath();
+				const pts: [number, number, number][] = [];
+				for (let alt = 0; alt <= 90; alt += 5) pts.push(this.altAzVec(alt, this.sweepAz - k * 1.1));
+				this.polyline(pts);
+				ctx.strokeStyle = `rgba(255,214,130,${0.55 / (k + 1)})`;
+				ctx.lineWidth = k ? 5 : 1.6;
+				ctx.stroke();
+			}
+			ctx.lineWidth = 1;
+		}
+		const now = performance.now();
+		this.pings = this.pings.filter((p) => now - p.t < 1600);
+		for (const g of this.pings) {
+			const u = (now - g.t) / 1600;
+			const v = radecToVec(g.ra, g.dec);
+			const e = this.eqjToENU(v[0], v[1], v[2]);
+			const p = this.projENU(e[0], e[1], e[2]);
+			if (!this.visible(p)) continue;
+			ctx.globalAlpha = 1 - u;
+			ctx.strokeStyle = g.colour;
+			ctx.lineWidth = 1.6;
+			ctx.beginPath();
+			ctx.arc(p[0], p[1], 5 + 26 * Math.sqrt(u), 0, Math.PI * 2);
+			ctx.stroke();
+		}
+		ctx.globalAlpha = 1;
+		ctx.lineWidth = 1;
+	}
+
 	private drawBodies() {
 		const ctx = this.ctx;
 		for (const b of this.bodies) {
 			if (this.cull && b.alt < -1) continue;
-			const p = this.projENU(b.enu[0], b.enu[1], b.enu[2]);
+			const p = this.projENU(b.enu[0], b.enu[1], b.enu[2]).slice(); // projENU reuses its output array
 			if (!this.visible(p, 60)) continue;
 			const angR = Math.atan(RADII_KM[b.name] / (b.dist * AU));
 			const discPx = angR * this.scale;
@@ -1109,10 +1257,22 @@ export class SkyRenderer {
 				ctx.fill();
 			} else if (b.name === 'Moon') {
 				r = Math.max(discPx, 7);
-				this.drawMoon(p[0], p[1], r, b.illum);
+				if (r > 16) drawMoonDisc(ctx, this.projEqj, b, this.bodies[0].vec, this.astro, r, this.sunAlt < -4 || !!this.eyepiece);
+				else this.drawMoon(p[0], p[1], r, b);
 			} else {
-				r = clamp(Math.max(discPx, 2.2 + (2.5 - b.mag) * 0.55), 2, 40);
 				const col = PLANET_COLOURS[b.name];
+				const x = p[0],
+					y = p[1];
+				if (discPx > 3.2) {
+					// close enough to show a real disc
+					r = discPx;
+					drawPlanetDisc(ctx, this.projEqj, b, this.bodies[0].vec, this.astro, r, col);
+				} else r = clamp(2.2 + (2.5 - b.mag) * 0.55, 2, this.eyepiece ? 3 : 7);
+				if (b.name === 'Jupiter' && this.view.fov < 6) this.drawGalilean(b, discPx, r);
+				if (b.name === 'Saturn' && discPx > 3.2) r *= 2.27;
+				if (discPx <= 3.2) {
+				p[0] = x;
+				p[1] = y;
 				const g = ctx.createRadialGradient(p[0], p[1], r * 0.5, p[0], p[1], r * 3);
 				g.addColorStop(0, col + '66');
 				g.addColorStop(1, col + '00');
@@ -1124,14 +1284,11 @@ export class SkyRenderer {
 				ctx.beginPath();
 				ctx.arc(p[0], p[1], r, 0, Math.PI * 2);
 				ctx.fill();
-				if (b.name === 'Saturn' && r > 3) {
-					ctx.strokeStyle = col;
-					ctx.lineWidth = Math.max(1, r * 0.18);
-					ctx.beginPath();
-					ctx.ellipse(p[0], p[1], r * 2.1, r * 0.75, -0.35, 0, Math.PI * 2);
-					ctx.stroke();
 				}
+				p[0] = x;
+				p[1] = y;
 			}
+			if (this.eyepiece) continue;
 			const colour = b.name === 'Sun' ? '#ffe7a8' : b.name === 'Moon' ? '#e9e6dc' : PLANET_COLOURS[b.name];
 			this.label(b.name, p[0] + r + 5, p[1] + 4, colour, '600 12px "Archivo Variable", sans-serif', true);
 			this.hits.push({
@@ -1154,13 +1311,25 @@ export class SkyRenderer {
 		}
 	}
 
-	private drawMoon(x: number, y: number, r: number, k: number) {
+	private drawGalilean(b: DiscBody, discPx: number, shown: number) {
 		const ctx = this.ctx;
-		// direction to the Sun on screen sets the bright limb
-		const sp = this.projENU(this.sunENU[0], this.sunENU[1], this.sunENU[2]);
-		const sx = sp[0],
-			sy = sp[1];
-		const ang = Math.atan2(sy - y, sx - x);
+		for (const m of galilean(this.projEqj, b, this.astro, discPx)) {
+			// before the disc is resolved, moons lost in its glare are not drawn
+			const c = this.projEqj(b.vec);
+			if (discPx < 3.2 && Math.hypot(m.x - c.x, m.y - c.y) < shown + 1) continue;
+			ctx.fillStyle = m.transit ? '#6b4a34' : '#fdf3e0';
+			ctx.beginPath();
+			ctx.arc(m.x, m.y, Math.max(1.3, m.r), 0, Math.PI * 2);
+			ctx.fill();
+			if (!this.eyepiece && this.view.fov < 2.5 && !m.transit)
+				this.label(m.name, m.x + 5, m.y - 6, 'rgba(255,240,214,0.85)', '500 11px "Archivo Variable", sans-serif', true);
+		}
+	}
+
+	private drawMoon(x: number, y: number, r: number, b: DiscBody) {
+		const ctx = this.ctx;
+		const k = b.illum;
+		const ang = sunAngle(this.projEqj, b, this.bodies[0].vec);
 		ctx.save();
 		ctx.translate(x, y);
 		ctx.rotate(ang);
@@ -1227,7 +1396,15 @@ export class SkyRenderer {
 		ctx.strokeStyle = 'rgba(150,160,190,0.45)';
 		ctx.stroke(dark);
 
+		// Docked modules and visiting ships sit on top of each other: draw the station itself first,
+		// then skip anything within a few pixels of something already drawn
+		const lead = (n: number) => (n === 25544 ? 0 : n === 48274 ? 1 : 2);
+		special.sort((a, b) => lead(a.s.norad) - lead(b.s.norad));
+		const placed: number[][] = [];
 		for (const { s, p } of special) {
+			const picked = this.selected?.kind === 'sat' && this.selected.id === String(s.norad);
+			if (!picked && placed.some((q) => Math.hypot(q[0] - p[0], q[1] - p[1]) < 7)) continue;
+			placed.push(p);
 			const sel = this.selected?.kind === 'sat' && this.selected.id === String(s.norad);
 			const station = s.group === 'stations' || s.norad === 25544 || s.norad === 48274;
 			const r = station ? 3.4 : 2;
@@ -1249,7 +1426,7 @@ export class SkyRenderer {
 				ctx.lineWidth = 1;
 			}
 			if (this.layers.satLabels) {
-				const name = s.norad === 25544 ? 'ISS' : s.name.replace(/\s*\(.*\)$/, '');
+				const name = s.norad === 25544 ? 'ISS' : s.norad === 48274 ? 'Tiangong' : s.name.replace(/\s*\(.*\)$/, '');
 				this.label(name, p[0] + 6, p[1] - 5, station ? '#ffd36b' : 'rgba(220,228,255,0.85)', '600 11px "Archivo Variable", sans-serif', true);
 			}
 			this.hits.push({ x: p[0], y: p[1], r: 9, pri: 4.5, sat: s });
@@ -1372,6 +1549,9 @@ export class SkyRenderer {
 		} else if (s.kind === 'sat') {
 			const sat = this.sats.find((x) => String(x.norad) === s.id);
 			if (sat) p = this.projAltAz(sat.alt, sat.az);
+		} else if (s.kind === 'comet' && this.cometNow.some((c) => c.el.id === s.id)) {
+			const c = this.cometNow.find((x) => x.el.id === s.id)!;
+			p = this.projENU(...c.enu);
 		} else if (s.kind === 'sun' || s.kind === 'moon' || s.kind === 'planet') {
 			const b = this.bodies.find((x) => x.name.toLowerCase() === s.id);
 			if (b) p = this.projENU(b.enu[0], b.enu[1], b.enu[2]);
@@ -1384,7 +1564,11 @@ export class SkyRenderer {
 		const ctx = this.ctx;
 		ctx.strokeStyle = '#e3a43a';
 		ctx.lineWidth = 2;
-		const r = 16;
+		// stay clear of anything drawn larger than the usual marker
+		const big = this.bodies.find((b) => b.name.toLowerCase() === s.id);
+		const disc = big ? Math.atan(RADII_KM[big.name] / (big.dist * AU)) * this.scale * (big.name === 'Saturn' ? 2.3 : 1) : 0;
+		const r = Math.max(16, disc + 8);
+		if (r > Math.min(this.w, this.h) * 0.45) return;
 		for (let k = 0; k < 4; k++) {
 			const a = (k * Math.PI) / 2 + Math.PI / 4;
 			ctx.beginPath();
@@ -1427,6 +1611,7 @@ export class SkyRenderer {
 		if (this.layers.dso) this.drawDsos(lim);
 		this.drawStars(lim);
 		if (this.layers.radiants) this.drawRadiants();
+		if (this.layers.comets) this.drawComets(lim);
 		if (this.layers.planets) this.drawBodies();
 		if (this.layers.satellites) this.drawSatellites();
 		if (this.paths.length) this.drawPaths();
@@ -1434,6 +1619,7 @@ export class SkyRenderer {
 		else if (this.layers.horizon) this.drawTerrain();
 		this.drawObstructions();
 		if (this.layers.horizon) this.drawLandmarks();
+		if (this.sweepAz !== null || this.pings.length) this.drawSweep();
 		this.drawSelection();
 		if (this.layers.horizon) this.drawHorizonLabels();
 		if (this.nightVision > 0) this.toRed(this.nightVision);
@@ -1446,8 +1632,10 @@ export class SkyRenderer {
 		const ctx = this.ctx;
 		ctx.save();
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
-		ctx.globalCompositeOperation = 'color';
-		ctx.fillStyle = '#ff0000';
+		// 'color' lifts faint lines, which suits the map, but flattens anything bright. The eyepiece
+		// needs real greys, or the Moon's seas vanish
+		ctx.globalCompositeOperation = this.eyepiece ? 'saturation' : 'color';
+		ctx.fillStyle = this.eyepiece ? '#000' : '#ff0000';
 		ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
 		ctx.globalCompositeOperation = 'multiply';
 		ctx.fillStyle = `rgb(${Math.round(255 * k)},0,0)`;
@@ -1477,6 +1665,10 @@ export class SkyRenderer {
 		if (p.kind === 'sat') {
 			const s = this.sats.find((x) => String(x.norad) === p.id);
 			return s ? { alt: s.alt, az: s.az } : null;
+		}
+		if (p.kind === 'comet') {
+			const c = this.cometNow.find((x) => x.el.id === p.id);
+			if (c) return { alt: Math.asin(clamp(c.enu[2], -1, 1)) * R2D, az: (Math.atan2(c.enu[0], c.enu[1]) * R2D + 360) % 360 };
 		}
 		if (p.kind === 'sun' || p.kind === 'moon' || p.kind === 'planet') {
 			const b = this.bodies.find((x) => x.name.toLowerCase() === p.id);

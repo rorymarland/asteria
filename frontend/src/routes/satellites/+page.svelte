@@ -34,6 +34,7 @@
 	})();
 
 	let tles: any[] = [];
+	let version = 0;
 	let sats: { name: string; norad: number; group: string; lat: number; lon: number; height: number; alt: number; lit: boolean }[] = $state([]);
 	let selected: number | null = $state(null);
 	let track: number[][] = $state([]);
@@ -49,7 +50,7 @@
 		const r = await api('/api/satellites/tle', { groups: prefs.satGroups.join(',') || 'stations' });
 		tles = r.satellites;
 		groups = r.groups;
-		worker?.postMessage({ type: 'load', tles });
+		worker?.postMessage({ type: 'load', sats: tles, version: ++version });
 		tick();
 	}
 
@@ -80,6 +81,7 @@
 	onMount(() => {
 		worker = new Worker(new URL('$lib/sky/satworker.ts', import.meta.url), { type: 'module' });
 		worker.onmessage = (ev) => {
+			if (ev.data.version !== version) return;
 			const d: Float32Array = ev.data.data;
 			const out = [];
 			for (let i = 0; i < tles.length; i++) {
@@ -142,7 +144,13 @@
 		savePrefs();
 		loadTles().catch(() => {});
 	}
-	const nowPasses = $derived((passes?.passes ?? []).slice(0, 40));
+	// With 150+ bright satellites there are hundreds of passes a night, which buried the ISS
+	let which: 'stations' | 'high' | 'all' = $state('stations');
+	const nowPasses = $derived(
+		(passes?.passes ?? [])
+			.filter((p: any) => which === 'all' || p.norad === 25544 || p.norad === 48274 || (which === 'high' && (p.seen?.top ?? p.max).alt >= 60))
+			.slice(0, 40)
+	);
 </script>
 
 <main class="page">
@@ -208,6 +216,11 @@
 	<section class="section">
 		<div class="row">
 			<h2>Passes over {place?.name ?? 'you'}, next five days</h2>
+			<div class="filters tight">
+				{#each [['stations', 'ISS and Tiangong'], ['high', 'Plus high passes'], ['all', 'Everything']] as [k, label]}
+					<button class="chip" class:on={which === k} onclick={() => (which = k as typeof which)}>{label}</button>
+				{/each}
+			</div>
 			<label><input type="checkbox" bind:checked={showAll} onchange={loadPasses} /> Include passes you can't see</label>
 		</div>
 		{#if nowPasses.length}
@@ -219,10 +232,10 @@
 							<tr class:dim={!p.visible}>
 								<td><button class="link" onclick={() => pick(p.norad)}>{p.name}</button></td>
 								<td>{day(p.rise.time)}</td>
-								<td>{hm(p.rise.time)} {compass(p.rise.az)}</td>
-								<td>{hm(p.max.time)}, {p.max.alt}° {compass(p.max.az)}</td>
-								<td>{hm(p.set.time)} {compass(p.set.az)}</td>
-								<td>{p.mag !== null ? `mag ${p.mag}` : '—'}</td>
+								<td>{hm((p.seen?.from ?? p.rise).time)} {compass((p.seen?.from ?? p.rise).az)}{p.seen?.leaves_shadow ? `, out of shadow at ${Math.round(p.seen.from.alt)}°` : ''}</td>
+								<td>{hm((p.seen?.top ?? p.max).time)}, {Math.round((p.seen?.top ?? p.max).alt)}° {compass((p.seen?.top ?? p.max).az)}</td>
+								<td>{hm((p.seen?.until ?? p.set).time)} {compass((p.seen?.until ?? p.set).az)}{p.seen?.enters_shadow ? `, into shadow at ${Math.round(p.seen.until.alt)}°` : ''}</td>
+								<td>{p.mag !== null ? `mag ${p.mag.toFixed(1)}` : '—'}</td>
 								<td>{p.visible ? 'Yes' : p.sunlit ? 'Sky too bright' : 'In shadow'}</td>
 							</tr>
 						{/each}
@@ -261,6 +274,9 @@
 		flex-wrap: wrap;
 		gap: 8px;
 		margin-bottom: 14px;
+	}
+	.filters.tight {
+		margin: 0;
 	}
 	.selcard {
 		display: flex;

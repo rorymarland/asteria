@@ -232,6 +232,7 @@
 				{#if wiki?.description}<p class="desc">{wiki.description}</p>{/if}
 				<div class="cta">
 					<a class="btn primary" href="/?focus={encodeURIComponent(obj.id)}">Show in the sky</a>
+					{#if obj.id !== 'sun' && obj.kind !== 'constellation'}<a class="btn" href="/?focus={encodeURIComponent(obj.id)}&eyepiece=1">Through the eyepiece</a>{/if}
 					<button class="btn" class:on={onList(obj.id)} onclick={() => obj && toggleList({ id: obj.id, name: obj.name, kind: obj.kind === 'body' ? (obj.id === 'moon' ? 'moon' : obj.id === 'sun' ? 'sun' : 'planet') : obj.kind, ra: obj.ra ?? null, dec: obj.dec ?? null })}>
 						{onList(obj.id) ? '★ On your list' : '☆ Add to list'}
 					</button>

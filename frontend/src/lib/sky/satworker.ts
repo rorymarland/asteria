@@ -2,29 +2,55 @@
 // Propagates satellites off the main thread with SGP4 (satellite.js).
 import * as sat from 'satellite.js';
 
-interface Tle {
+interface Sat {
 	name: string;
 	norad: number;
-	l1: string;
-	l2: string;
+	/** epoch, mean motion, eccentricity, inclination, node, arg. perigee, mean anomaly, B*, ndot, nddot */
+	el: [string, number, number, number, number, number, number, number, number, number];
 	group: string;
 }
 
-let recs: { rec: sat.SatRec; norad: number }[] = [];
+// One slot per satellite sent, null if unusable, so results always line up with the caller's list
+let recs: (sat.SatRec | null)[] = [];
+let ids: number[] = [];
+let version = 0;
 const RE = 6378.137;
+
+function build(s: Sat): sat.SatRec | null {
+	try {
+		const [EPOCH, MEAN_MOTION, ECCENTRICITY, INCLINATION, RA_OF_ASC_NODE, ARG_OF_PERICENTER, MEAN_ANOMALY, BSTAR, MEAN_MOTION_DOT, MEAN_MOTION_DDOT] = s.el;
+		const rec = sat.json2satrec({
+			OBJECT_NAME: s.name,
+			OBJECT_ID: '',
+			EPOCH,
+			MEAN_MOTION,
+			ECCENTRICITY,
+			INCLINATION,
+			RA_OF_ASC_NODE,
+			ARG_OF_PERICENTER,
+			MEAN_ANOMALY,
+			EPHEMERIS_TYPE: 0,
+			CLASSIFICATION_TYPE: 'U',
+			NORAD_CAT_ID: s.norad,
+			ELEMENT_SET_NO: 0,
+			REV_AT_EPOCH: 0,
+			BSTAR,
+			MEAN_MOTION_DOT,
+			MEAN_MOTION_DDOT
+		} as sat.OMMJsonObject);
+		return rec.error ? null : rec;
+	} catch {
+		return null;
+	}
+}
 
 self.onmessage = (e: MessageEvent) => {
 	const msg = e.data;
 	if (msg.type === 'load') {
-		recs = [];
-		for (const t of msg.tles as Tle[]) {
-			try {
-				const rec = sat.twoline2satrec(t.l1, t.l2);
-				recs.push({ rec, norad: t.norad });
-			} catch {
-				/* skip malformed */
-			}
-		}
+		const list = msg.sats as Sat[];
+		recs = list.map(build);
+		ids = list.map((s) => s.norad);
+		version = msg.version ?? 0;
 		return;
 	}
 	if (msg.type === 'propagate') {
@@ -44,9 +70,10 @@ self.onmessage = (e: MessageEvent) => {
 		for (let i = 0; i < recs.length; i++) {
 			const o = i * 7;
 			out[o + 1] = -99;
-			const pv = sat.propagate(recs[i].rec, date);
-			const p = pv.position;
-			if (!p || typeof p === 'boolean') continue;
+			const rec = recs[i];
+			if (!rec) continue;
+			const p = sat.propagate(rec, date)?.position;
+			if (!p || typeof p === 'boolean' || !Number.isFinite(p.x)) continue;
 			const ecf = sat.eciToEcf(p, gmst);
 			const look = sat.ecfToLookAngles(obs, ecf);
 			const gd = sat.eciToGeodetic(p, gmst);
@@ -68,28 +95,19 @@ self.onmessage = (e: MessageEvent) => {
 			out[o + 6] = gd.height;
 		}
 		let trackPts: number[] | null = null;
-		if (track !== undefined) {
-			const idx = recs.findIndex((r) => r.norad === track);
-			if (idx >= 0) {
-				trackPts = [];
-				for (let m = -10; m <= 20; m += 0.5) {
-					const d = new Date(time + m * 60000);
-					const pv = sat.propagate(recs[idx].rec, d);
-					const p = pv.position;
-					if (!p || typeof p === 'boolean') continue;
-					const g = sat.gstime(d);
-					const look = sat.ecfToLookAngles(obs, sat.eciToEcf(p, g));
-					const gd = sat.eciToGeodetic(p, g);
-					trackPts.push(
-						(look.azimuth * 180) / Math.PI,
-						(look.elevation * 180) / Math.PI,
-						m,
-						(gd.latitude * 180) / Math.PI,
-						(gd.longitude * 180) / Math.PI
-					);
-				}
+		const rec = track !== undefined ? recs[ids.indexOf(track)] : null;
+		if (rec) {
+			trackPts = [];
+			for (let m = -10; m <= 20; m += 0.5) {
+				const d = new Date(time + m * 60000);
+				const p = sat.propagate(rec, d)?.position;
+				if (!p || typeof p === 'boolean') continue;
+				const g = sat.gstime(d);
+				const look = sat.ecfToLookAngles(obs, sat.eciToEcf(p, g));
+				const gd = sat.eciToGeodetic(p, g);
+				trackPts.push((look.azimuth * 180) / Math.PI, (look.elevation * 180) / Math.PI, m, (gd.latitude * 180) / Math.PI, (gd.longitude * 180) / Math.PI);
 			}
 		}
-		(self as unknown as Worker).postMessage({ type: 'positions', time, data: out, track: trackPts }, [out.buffer]);
+		(self as unknown as Worker).postMessage({ type: 'positions', time, version, data: out, track: trackPts }, [out.buffer]);
 	}
 };

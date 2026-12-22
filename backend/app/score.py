@@ -64,7 +64,8 @@ def confidence(spread: float | None) -> str:
 
 def nightly(lat: float, lon: float, elev: float, bortle: int | None, tz: str,
             hourly: list[dict] | None, models: dict | None, astro7: list[dict] | None,
-            aurora_status: str | None = None, kp_forecast: list[dict] | None = None) -> list[dict]:
+            aurora_status: str | None = None, kp_forecast: list[dict] | None = None,
+            now: datetime | None = None) -> list[dict]:
     zone = ZoneInfo(tz)
     obs = observer(lat, lon, elev)
 
@@ -87,12 +88,16 @@ def nightly(lat: float, lon: float, elev: float, bortle: int | None, tz: str,
             return best[1].get("transparency")
         return None
 
+    # Forecasts start at midnight UTC, so without this the first "night" would be the one just gone
+    now = now or datetime.now(timezone.utc)
     hours = []
     for ts in sorted(cloud):
         c = cloud[ts]
         if c["cloud"] is None:
             continue
         t = _parse(ts)
+        if t + timedelta(hours=1) <= now:
+            continue
         at = to_time(t)
         sun = horizontal(ae.Body.Sun, at, obs)[0]
         if sun > -6:
