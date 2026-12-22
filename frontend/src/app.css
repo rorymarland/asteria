@@ -29,7 +29,6 @@
 
 :root[data-theme='dark'],
 :root[data-theme='red'] main.page {
-	--nv-dot: #d00000;
 	--paper: #070b18;
 	--surface: #0f1629;
 	--surface-2: #141d35;
@@ -311,4 +310,8 @@ table.data tr.dim td {
 		transition: none !important;
 		animation: none !important;
 	}
+}
+
+:root[data-theme='red'] {
+	--nv-dot: #d00000;
 }
